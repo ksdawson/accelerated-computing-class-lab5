@@ -342,10 +342,10 @@ __global__ void matmul_improved(
     // Iterate over tiles
     for (uint32_t idx = blockIdx.x; idx < tiles_per_col * tiles_per_row; idx += gridDim.x) {
         // Tile indices
-        // uint32_t tile_i = idx / tiles_per_row; // Row major
-        // uint32_t tile_k = idx % tiles_per_row;
-        const uint32_t tile_k = idx / tiles_per_col; // Col major
-        const uint32_t tile_i = idx % tiles_per_col;
+        uint32_t tile_i = idx / tiles_per_row; // Row major
+        uint32_t tile_k = idx % tiles_per_row;
+        // const uint32_t tile_k = idx / tiles_per_col; // Col major
+        // const uint32_t tile_i = idx % tiles_per_col;
 
         // Move buffers
         float const *tile_a = a + tile_i * tile_height * size_j;
