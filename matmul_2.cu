@@ -74,29 +74,44 @@ template <int N> __device__ __forceinline__ void async_wait_pending() {
 
 #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your Lab 4 kernel!
 
+// __device__ void load_buffer_transpose(
+//     float const *src, uint32_t src_width, 
+//     float *dst, uint32_t dst_height, uint32_t dst_width
+// ) {
+//     for (uint32_t idx = threadIdx.x; idx < dst_height * dst_width; idx += blockDim.x) {
+//         // Get index to copy
+//         uint32_t i = idx / dst_width;
+//         uint32_t j = idx % dst_width;
+//         // Transpose while copying: dst[j * dst_height + i] = src[i * src_width + j];
+//         dst[j * dst_height + i] = src[i * src_width + j];
+//     }
+//     __syncthreads();
+// }
 __device__ void load_buffer(
     const float *src, uint32_t src_width,
-    float *dst, uint32_t dst_height, uint32_t dst_width
+    float *dst, uint32_t dst_width,
+    uint32_t num_items
 ) {
-    const uint32_t vec_width = dst_width / 4;
     const float4 *src4 = reinterpret_cast<const float4*>(src);
     float4 *dst4 = reinterpret_cast<float4*>(dst);
     const uint32_t src_vec_width = src_width / 4;
-    for (uint32_t idx = threadIdx.x; idx < dst_height * vec_width; idx += blockDim.x) {
+    const uint32_t dst_vec_width = dst_width / 4;
+    for (uint32_t idx = threadIdx.x; idx < num_items / 4; idx += blockDim.x) {
         // Compute 2D index in terms of float4s
-        const uint32_t i = idx / vec_width;
-        const uint32_t j = idx % vec_width;
+        const uint32_t i = idx / dst_vec_width;
+        const uint32_t j = idx % dst_vec_width;
         // Vectorized load and store
         float4 val = src4[i * src_vec_width + j];
-        dst4[i * vec_width + j] = val;
+        dst4[i * dst_vec_width + j] = val;
     }
     __syncthreads();
 }
 __device__ void load_buffer_async(
     float const *src, uint32_t src_width, 
-    float *dst, const uint32_t dst_height, const uint32_t dst_width
+    float *dst, const uint32_t dst_width,
+    uint32_t num_items
 ) {
-    for (uint32_t idx = threadIdx.x; idx < dst_height * dst_width / 4; idx += blockDim.x) {
+    for (uint32_t idx = threadIdx.x; idx < num_items / 4; idx += blockDim.x) {
         // Get index to copy
         const uint32_t flat_idx = idx * 4;
         const uint32_t i = flat_idx / dst_width;
@@ -123,8 +138,8 @@ __device__ void matmul_l1_reg_tile(
     float local_c_ik[c_ik_size * c_ik_size] = {0.0f};
 
     // Load compute buffer
-    load_buffer(a, size_j, local_a, sram_height, sram_width);
-    load_buffer(b, size_k, local_b, sram_width, sram_height);
+    load_buffer(a, size_j, local_a, sram_width, sram_height * sram_width);
+    load_buffer(b, size_k, local_b, sram_height, sram_width * sram_height);
 
     // Iterate over local buffers
     for (uint32_t idx = 0; idx < size_j / sram_width - 1; ++idx) {
@@ -133,8 +148,8 @@ __device__ void matmul_l1_reg_tile(
         b += sram_width * size_k;
 
         // Load stage buffer
-        load_buffer_async(a, size_j, local_a_stage, sram_height, sram_width);
-        load_buffer_async(b, size_k, local_b_stage, sram_width, sram_height);
+        load_buffer_async(a, size_j, local_a_stage, sram_width, sram_height * sram_width);
+        load_buffer_async(b, size_k, local_b_stage, sram_height, sram_width * sram_height);
 
         // Iterate over a_i, b_k
         #pragma unroll
@@ -261,10 +276,22 @@ __device__ void matmul_tile(
 
     // Keep c_ik's in local registers
     float local_c_ik[subtile_size * subtile_size] = {0.0f};
+    // Reuse local_c_ik as a temp buffer to transpose local_a
+    // float *local_a_transpose = local_c_ik;
 
     // Load compute buffer
-    load_buffer(a, size_j, local_a, tile_height, smem_subtile_size);
-    load_buffer(b, size_k, local_b, smem_subtile_size, tile_width);
+    load_buffer(a, size_j, local_a, smem_subtile_size, tile_height * smem_subtile_size);
+    load_buffer(b, size_k, local_b, tile_width, smem_subtile_size * tile_width);
+
+    // Transpose local_a
+    // const uint32_t reg_buffer_height = (tile_height * smem_subtile_size / blockDim.x) / 4;
+    // const uint32_t reg_buffer_width = 4;
+    // const uint32_t transpose_i = (threadIdx.x / (smem_subtile_size / reg_buffer_width)) * reg_buffer_height;
+    // const uint32_t transpose_j = (threadIdx.x % (smem_subtile_size / reg_buffer_width)) * reg_buffer_width;
+    // const uint32_t local_a_offset = transpose_i * smem_subtile_size + transpose_j;
+    // // Reuse local_c_ik as a temp buffer to transpose local_a
+    // load_buffer(local_a + local_a_offset, smem_subtile_size, local_a_transpose, reg_buffer_height, reg_buffer_width);
+    // load_buffer_transpose(local_a_transpose, reg_buffer_width, local_a + local_a_offset, uint32_t dst_height, uint32_t dst_width);
 
     // Iterate over local buffers
     for (uint32_t idx = 0; idx < size_j / smem_subtile_size - 1; ++idx) {
@@ -273,8 +300,11 @@ __device__ void matmul_tile(
         b += smem_subtile_size * size_k;
 
         // Load stage buffer
-        load_buffer_async(a, size_j, local_a_stage, tile_height, smem_subtile_size);
-        load_buffer_async(b, size_k, local_b_stage, smem_subtile_size, tile_width);
+        load_buffer_async(a, size_j, local_a_stage, smem_subtile_size, tile_height * smem_subtile_size);
+        load_buffer_async(b, size_k, local_b_stage, tile_width, smem_subtile_size * tile_width);
+
+        // Transpose local_a
+        // transpose_smem_buffer(local_a, smem_subtile_size, local_a_transpose, reg_buffer_height, reg_buffer_width);
 
         // Iterate over a_i, b_k
         #pragma unroll
@@ -283,9 +313,11 @@ __device__ void matmul_tile(
             #pragma unroll
             for (uint32_t k = 0; k < subtile_size; ++k) {
                 const float tmp = local_b[b_j_offset + k];
+                // const uint32_t a_i_offset = j * tile_height + start_i;
                 #pragma unroll
                 for (uint32_t i = 0; i < subtile_size; ++i) {
                     local_c_ik[i * subtile_size + k] += local_a[(start_i + i) * smem_subtile_size + j] * tmp;
+                    // local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
                 }
             }
         }
@@ -297,15 +329,18 @@ __device__ void matmul_tile(
         std::swap(local_b, local_b_stage);
     }
     // Process last block
+    // transpose_smem_buffer(local_a, smem_subtile_size, local_a_transpose, reg_buffer_height, reg_buffer_width);
     #pragma unroll
     for (uint32_t j = 0; j < smem_subtile_size; ++j) {
         const uint32_t b_j_offset = j * tile_width + start_k;
         #pragma unroll
         for (uint32_t k = 0; k < subtile_size; ++k) {
             const float tmp = local_b[b_j_offset + k];
+            // const uint32_t a_i_offset = j * tile_height + start_i;
             #pragma unroll
             for (uint32_t i = 0; i < subtile_size; ++i) {
                 local_c_ik[i * subtile_size + k] += local_a[(start_i + i) * smem_subtile_size + j] * tmp;
+                // local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
             }
         }
     }
