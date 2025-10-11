@@ -249,24 +249,144 @@ void launch_matmul_l1_reg(
 
 namespace matmul_improved {
 
+template <uint32_t tile_height, uint32_t tile_width, uint32_t subtile_size, uint32_t smem_subtile_size>
+__device__ void matmul_tile(
+    const uint32_t size_i, const uint32_t size_j, const uint32_t size_k, // Matrix dimensions
+    float const *a, float const *b, float *c, // Matrices in GMEM
+    float *local_a, float *local_b, float *local_a_stage, float *local_b_stage // Matrices in SMEM
+) {
+    // Each thread gets a c_ik block
+    const uint32_t start_i = (threadIdx.x / (tile_width / subtile_size)) * subtile_size;
+    const uint32_t start_k = (threadIdx.x % (tile_width / subtile_size)) * subtile_size;
+
+    // Keep c_ik's in local registers
+    float local_c_ik[subtile_size * subtile_size] = {0.0f};
+
+    // Load compute buffer
+    load_buffer(a, size_j, local_a, tile_height, smem_subtile_size);
+    load_buffer(b, size_k, local_b, smem_subtile_size, tile_width);
+
+    // Iterate over local buffers
+    for (uint32_t idx = 0; idx < size_j / smem_subtile_size - 1; ++idx) {
+        // Move global buffers
+        a += smem_subtile_size;
+        b += smem_subtile_size * size_k;
+
+        // Load stage buffer
+        load_buffer_async(a, size_j, local_a_stage, tile_height, smem_subtile_size);
+        load_buffer_async(b, size_k, local_b_stage, smem_subtile_size, tile_width);
+
+        // Iterate over a_i, b_k
+        #pragma unroll
+        for (uint32_t j = 0; j < smem_subtile_size; ++j) {
+            const uint32_t b_j_offset = j * tile_width + start_k;
+            #pragma unroll
+            for (uint32_t k = 0; k < subtile_size; ++k) {
+                const float tmp = local_b[b_j_offset + k];
+                #pragma unroll
+                for (uint32_t i = 0; i < subtile_size; ++i) {
+                    local_c_ik[i * subtile_size + k] += local_a[(start_i + i) * smem_subtile_size + j] * tmp;
+                }
+            }
+        }
+
+        // Swap double buffers
+        __syncthreads();
+        __pipeline_wait_prior(0);
+        std::swap(local_a, local_a_stage);
+        std::swap(local_b, local_b_stage);
+    }
+    // Process last block
+    #pragma unroll
+    for (uint32_t j = 0; j < smem_subtile_size; ++j) {
+        const uint32_t b_j_offset = j * tile_width + start_k;
+        #pragma unroll
+        for (uint32_t k = 0; k < subtile_size; ++k) {
+            const float tmp = local_b[b_j_offset + k];
+            #pragma unroll
+            for (uint32_t i = 0; i < subtile_size; ++i) {
+                local_c_ik[i * subtile_size + k] += local_a[(start_i + i) * smem_subtile_size + j] * tmp;
+            }
+        }
+    }
+
+    // Write back to main memory at the end
+    #pragma unroll
+    for (uint32_t c_ik_idx = 0; c_ik_idx < subtile_size * subtile_size; ++c_ik_idx) {
+        const uint32_t i = start_i + c_ik_idx / subtile_size;
+        const uint32_t k = start_k + c_ik_idx % subtile_size;
+        c[i * size_k + k] = local_c_ik[c_ik_idx];
+    }
+}
+
+template <uint32_t tile_height, uint32_t tile_width, uint32_t subtile_size, uint32_t smem_subtile_size>
+__launch_bounds__(1024)
 __global__ void matmul_improved(
-    int32_t size_i,
-    int32_t size_j,
-    int32_t size_k,
-    float const *a, /* pointer to GPU memory */
-    float const *b, /* pointer to GPU memory */
-    float *c /* pointer to GPU memory */) {
-    /* TODO: your GPU code here */
+    const int32_t size_i, const int32_t size_j, const int32_t size_k,
+    float const *a,  float const *b, float *c
+) {
+    // Grid dimensions
+    const uint32_t tiles_per_row = size_k / tile_width;
+    const uint32_t tiles_per_col = size_i / tile_height;
+
+    // Setup the block's SRAM
+    extern __shared__ float sram[];
+    // Split the SRAM into a double buffer
+    constexpr uint32_t a_double_buffer_size = tile_height * smem_subtile_size;
+    constexpr uint32_t b_double_buffer_size = tile_width * smem_subtile_size;
+    float *local_a = sram;
+    float *local_a_stage = local_a + a_double_buffer_size;
+    float *local_b = local_a_stage + a_double_buffer_size;
+    float *local_b_stage = local_b + b_double_buffer_size;
+
+    // Iterate over tiles
+    for (uint32_t idx = blockIdx.x; idx < tiles_per_col * tiles_per_row; idx += gridDim.x) {
+        // Tile indices
+        // uint32_t tile_i = idx / tiles_per_row; // Row major
+        // uint32_t tile_k = idx % tiles_per_row;
+        const uint32_t tile_k = idx / tiles_per_col; // Col major
+        const uint32_t tile_i = idx % tiles_per_col;
+
+        // Move buffers
+        float const *tile_a = a + tile_i * tile_height * size_j;
+        float const *tile_b = b + tile_k * tile_width;
+        float *tile_c = c + tile_i * tile_height * size_i + tile_k * tile_width;
+
+        matmul_tile<tile_height, tile_width, subtile_size, smem_subtile_size>(
+            size_i, size_j, size_k,
+            tile_a, tile_b, tile_c,
+            local_a, local_b,
+            local_a_stage, local_b_stage
+        );
+    }
 }
 
 void launch_matmul_improved(
     int32_t size_i,
     int32_t size_j,
     int32_t size_k,
-    float const *a, /* pointer to GPU memory */
-    float const *b, /* pointer to GPU memory */
-    float *c /* pointer to GPU memory */) {
-    /* TODO: your CPU code here */
+    float const *a,
+    float const *b,
+    float *c) {
+    // Thread block dimensions
+    constexpr uint32_t num_blocks = 48;
+    constexpr uint32_t num_warps = 8; // Tuning parameter
+    constexpr uint32_t num_threads = 32;
+
+    // Tile dimensions
+    constexpr uint32_t subtile_size = 4; // Tuning parameter
+    constexpr uint32_t tile_height = num_warps * subtile_size;
+    constexpr uint32_t tile_width = num_threads * subtile_size;
+
+    // SMEM dimensions
+    constexpr uint32_t smem_subtile_size = 2 * 32; // Tuning parameter
+    // local_a: tile_height x smem_subtile_size
+    // local_b: tile_width x smem_subtile_size
+    constexpr int smem_size_bytes = (tile_height + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
+
+    // Should we have separate kernels for diff matrix sizes? The tile size above won't utilize all SMs for small matrices
+    CUDA_CHECK(cudaFuncSetAttribute(matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_bytes));
+    matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size><<<num_blocks, num_warps * num_threads, smem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
 }
 
 }; // namespace matmul_improved
@@ -663,7 +783,7 @@ int main(int argc, char **argv) {
         // {32, 3072, 3072},
         // {16, 3072, 3072},
         // {1, 3072, 3072},
-        // {256, 256, 256},
+        {256, 256, 256},
         // {256, 256, 1024},
         // {256, 256, 8192},
         // {128, 128, 32768},
