@@ -320,7 +320,7 @@ __device__ void matmul_tile(
 }
 
 template <uint32_t tile_height, uint32_t tile_width, uint32_t subtile_size, uint32_t smem_subtile_size>
-__launch_bounds__(1024)
+__launch_bounds__(256)
 __global__ void matmul_improved(
     const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a,  float const *b, float *c
