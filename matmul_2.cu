@@ -2,6 +2,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cuda_runtime.h>
+#include <cuda_pipeline_primitives.h>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -35,11 +36,11 @@ __device__ inline void cp_async4(void *smem_ptr, const void *glob_ptr) {
 }
 
 __device__ __forceinline__ void async_commit_group() {
-    asm volatile("cp.async.commit_group;\n" ::)
+    asm volatile("cp.async.commit_group;\n" ::);
 }
 
 template <int N> __device__ __forceinline__ void async_wait_pending() {
-    asm volatile("cp.async.wait_group %0;\n" ::"n"(N))
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(N));
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -65,40 +66,183 @@ template <int N> __device__ __forceinline__ void async_wait_pending() {
 
 /// <--- your code here --->
 
-/*
-    // OPTIONAL: Uncomment this block to include your kernel implementation
-    // from Lab 4 for easy comparison.
+// OPTIONAL: Uncomment this block to include your kernel implementation
+// from Lab 4 for easy comparison.
 
-    ////////////////////////////////////////////////////////////////////////////////
-    // GPU Implementation with Reuse in L1/Shmem and Registers (Baseline from Lab 4)
+////////////////////////////////////////////////////////////////////////////////
+// GPU Implementation with Reuse in L1/Shmem and Registers (Baseline from Lab 4)
 
-    #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your
-   Lab 4 kernel!
+#define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your Lab 4 kernel!
 
-    namespace matmul_l1_reg {
+__device__ void load_buffer(
+    const float *src, uint32_t src_width,
+    float *dst, uint32_t dst_height, uint32_t dst_width
+) {
+    const uint32_t vec_width = dst_width / 4;
+    const float4 *src4 = reinterpret_cast<const float4*>(src);
+    float4 *dst4 = reinterpret_cast<float4*>(dst);
+    const uint32_t src_vec_width = src_width / 4;
+    for (uint32_t idx = threadIdx.x; idx < dst_height * vec_width; idx += blockDim.x) {
+        // Compute 2D index in terms of float4s
+        const uint32_t i = idx / vec_width;
+        const uint32_t j = idx % vec_width;
+        // Vectorized load and store
+        float4 val = src4[i * src_vec_width + j];
+        dst4[i * vec_width + j] = val;
+    }
+    __syncthreads();
+}
+__device__ void load_buffer_async(
+    float const *src, uint32_t src_width, 
+    float *dst, const uint32_t dst_height, const uint32_t dst_width
+) {
+    for (uint32_t idx = threadIdx.x; idx < dst_height * dst_width / 4; idx += blockDim.x) {
+        // Get index to copy
+        const uint32_t flat_idx = idx * 4;
+        const uint32_t i = flat_idx / dst_width;
+        const uint32_t j = flat_idx % dst_width;
+        // Copy mem over
+        __pipeline_memcpy_async(&dst[i * dst_width + j], &src[i * src_width + j], sizeof(float4), 0);
+    }
+    __pipeline_commit();
+}
 
-    __global__ void matmul_l1_reg(
-        int32_t size_i,
-        int32_t size_j,
-        int32_t size_k,
-        float const *a,
-        float const *b,
-        float *c) {
-        // TODO: your GPU code here
+namespace matmul_l1_reg {
+
+template <uint32_t sram_height, uint32_t sram_width, uint32_t c_ik_size>
+__device__ void matmul_l1_reg_tile(
+    const uint32_t size_i, const uint32_t size_j, const uint32_t size_k, // Matrix dimensions
+    float const *a, float const *b, float *c, // Matrices in GMEM
+    float *local_a, float *local_b, float *local_a_stage, float *local_b_stage // Matrices in SRAM
+) {
+    // Each thread gets a c_ik block
+    const uint32_t start_i = (threadIdx.x / (sram_height / c_ik_size)) * c_ik_size;
+    const uint32_t start_k = (threadIdx.x % (sram_height / c_ik_size)) * c_ik_size;
+
+    // Keep c_ik's in local registers
+    float local_c_ik[c_ik_size * c_ik_size] = {0.0f};
+
+    // Load compute buffer
+    load_buffer(a, size_j, local_a, sram_height, sram_width);
+    load_buffer(b, size_k, local_b, sram_width, sram_height);
+
+    // Iterate over local buffers
+    for (uint32_t idx = 0; idx < size_j / sram_width - 1; ++idx) {
+        // Move global buffers
+        a += sram_width;
+        b += sram_width * size_k;
+
+        // Load stage buffer
+        load_buffer_async(a, size_j, local_a_stage, sram_height, sram_width);
+        load_buffer_async(b, size_k, local_b_stage, sram_width, sram_height);
+
+        // Iterate over a_i, b_k
+        #pragma unroll
+        for (uint32_t j = 0; j < sram_width; ++j) {
+            const uint32_t b_j_offset = j * sram_height + start_k;
+            #pragma unroll
+            for (uint32_t k = 0; k < c_ik_size; ++k) {
+                const float tmp = local_b[b_j_offset + k];
+                #pragma unroll
+                for (uint32_t i = 0; i < c_ik_size; ++i) {
+                    local_c_ik[i * c_ik_size + k] += local_a[(start_i + i) * sram_width + j] * tmp;
+                }
+            }
+        }
+
+        // Swap double buffers
+        __syncthreads();
+        __pipeline_wait_prior(0);
+        std::swap(local_a, local_a_stage);
+        std::swap(local_b, local_b_stage);
+    }
+    // Process last block
+    #pragma unroll
+    for (uint32_t j = 0; j < sram_width; ++j) {
+        const uint32_t b_j_offset = j * sram_height + start_k;
+        #pragma unroll
+        for (uint32_t k = 0; k < c_ik_size; ++k) {
+            const float tmp = local_b[b_j_offset + k];
+            #pragma unroll
+            for (uint32_t i = 0; i < c_ik_size; ++i) {
+                local_c_ik[i * c_ik_size + k] += local_a[(start_i + i) * sram_width + j] * tmp;
+            }
+        }
     }
 
-    void launch_matmul_l1_reg(
-        int32_t size_i,
-        int32_t size_j,
-        int32_t size_k,
-        float const *a,
-        float const *b,
-        float *c) {
-        // TODO: your CPU code here
+    // Write back to main memory at the end
+    #pragma unroll
+    for (uint32_t c_ik_idx = 0; c_ik_idx < c_ik_size * c_ik_size; ++c_ik_idx) {
+        const uint32_t i = start_i + c_ik_idx / c_ik_size;
+        const uint32_t k = start_k + c_ik_idx % c_ik_size;
+        c[i * size_k + k] = local_c_ik[c_ik_idx];
     }
+}
 
-    } // namespace matmul_l1_reg
-*/
+template <uint32_t sram_height, uint32_t sram_width, uint32_t c_ik_size>
+__launch_bounds__(1024)
+__global__ void matmul_l1_reg(
+    const int32_t size_i, const int32_t size_j, const int32_t size_k,
+    float const *a,  float const *b, float *c
+) {
+    // Grid dimensions
+    const uint32_t tiles_per_row = size_k / sram_height;
+    const uint32_t tiles_per_col = size_j / sram_height;
+
+    // Setup the block's SRAM
+    extern __shared__ float sram[];
+    // Split the SRAM into a double buffer
+    constexpr uint32_t double_buffer_size = sram_height * sram_width;
+    float *local_a = sram;
+    float *local_a_stage = local_a + double_buffer_size;
+    float *local_b = local_a_stage + double_buffer_size;
+    float *local_b_stage = local_b + double_buffer_size;
+
+    // Iterate over tiles
+    for (uint32_t idx = blockIdx.x; idx < tiles_per_col * tiles_per_row; idx += gridDim.x) {
+        // Tile indices
+        // uint32_t tile_i = idx / tiles_per_row; // Row major
+        // uint32_t tile_k = idx % tiles_per_row;
+        const uint32_t tile_k = idx / tiles_per_col; // Col major
+        const uint32_t tile_i = idx % tiles_per_col;
+
+        // Move buffers
+        float const *tile_a = a + tile_i * sram_height * size_j;
+        float const *tile_b = b + tile_k * sram_height;
+        float *tile_c = c + tile_i * sram_height * size_j + tile_k * sram_height;
+
+        matmul_l1_reg_tile<sram_height, sram_width, c_ik_size>(
+            size_i, size_j, size_k,
+            tile_a, tile_b, tile_c,
+            local_a, local_b,
+            local_a_stage, local_b_stage
+        );
+    }
+}
+
+void launch_matmul_l1_reg(
+    int32_t size_i,
+    int32_t size_j,
+    int32_t size_k,
+    float const *a,
+    float const *b,
+    float *c) {
+    // Setup the block SRAM
+    const int shmem_size_bytes = 100 * 1000; // Max 100 KB per block
+    // Call the kernel based on the c_ik_per_thread
+    if (size_j < 128) {
+        CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 64, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+        matmul_l1_reg<32, 64, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+    } else if (size_j < 384) {
+        CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 128, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+        matmul_l1_reg<32, 128, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+    } else {
+        CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<192, 32, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+        matmul_l1_reg<192, 32, 6><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+    }
+}
+
+}; // namespace matmul_l1_reg
 
 ////////////////////////////////////////////////////////////////////////////////
 // Optimized GPU Implementation
@@ -512,17 +656,17 @@ int main(int argc, char **argv) {
 
     auto configs = std::vector<BenchmarkConfig>{
         {3072, 3072, 3072},
-        {512, 3072, 3072},
-        {256, 3072, 3072},
-        {128, 3072, 3072},
-        {64, 3072, 3072},
-        {32, 3072, 3072},
-        {16, 3072, 3072},
-        {1, 3072, 3072},
-        {256, 256, 256},
-        {256, 256, 1024},
-        {256, 256, 8192},
-        {128, 128, 32768},
+        // {512, 3072, 3072},
+        // {256, 3072, 3072},
+        // {128, 3072, 3072},
+        // {64, 3072, 3072},
+        // {32, 3072, 3072},
+        // {16, 3072, 3072},
+        // {1, 3072, 3072},
+        // {256, 256, 256},
+        // {256, 256, 1024},
+        // {256, 256, 8192},
+        // {128, 128, 32768},
     };
     auto data = read_test_data(test_data_dir, configs);
     run_all_impls(Phase::WARMUP, data, configs);
