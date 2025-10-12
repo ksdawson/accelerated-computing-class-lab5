@@ -74,17 +74,14 @@ template <int N> __device__ __forceinline__ void async_wait_pending() {
 
 #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your Lab 4 kernel!
 
-template <uint32_t tmp_size>
 __device__ void transpose_buffer(
     float *dst, uint32_t dst_width,
-    uint32_t num_items
+    uint32_t num_items, float4 *tmp4
 ) {
     // Vectorize dst
     float4 *dst4 = reinterpret_cast<float4*>(dst);
     const uint32_t dst_vec_width = dst_width / 4;
     // Vector load entire buffer into registers
-    float tmp[tmp_size];
-    float4 *tmp4 = reinterpret_cast<float4*>(tmp);
     for (uint32_t idx = threadIdx.x; idx < num_items / 4; idx += blockDim.x) {
         const uint32_t i = idx / dst_vec_width;
         const uint32_t j = idx % dst_vec_width;
@@ -297,8 +294,10 @@ __device__ void matmul_tile(
     load_buffer(a, size_j, local_a, smem_subtile_size, tile_height * smem_subtile_size);
     load_buffer(b, size_k, local_b, tile_width, smem_subtile_size * tile_width);
 
-    // local_a transpose tmp buffer size
+    // local_a transpose tmp buffer
     constexpr uint32_t transpose_size = tile_height * smem_subtile_size / 256; // TODO: Don't hardcode # threads
+    float tmp[transpose_size];
+    float4 *tmp4 = reinterpret_cast<float4*>(tmp);
 
     // Iterate over local buffers
     for (uint32_t idx = 0; idx < size_j / smem_subtile_size - 1; ++idx) {
@@ -311,7 +310,7 @@ __device__ void matmul_tile(
         load_buffer_async(b, size_k, local_b_stage, tile_width, smem_subtile_size * tile_width);
 
         // Transpose local_a
-        transpose_buffer<transpose_size>(local_a, smem_subtile_size, tile_height * smem_subtile_size);
+        transpose_buffer(local_a, smem_subtile_size, tile_height * smem_subtile_size, tmp4);
 
         // Iterate over a_i, b_k
         #pragma unroll
@@ -335,7 +334,7 @@ __device__ void matmul_tile(
         std::swap(local_b, local_b_stage);
     }
     // Process last block
-    transpose_buffer<transpose_size>(local_a, smem_subtile_size, tile_height * smem_subtile_size);
+    transpose_buffer(local_a, smem_subtile_size, tile_height * smem_subtile_size, tmp4);
     #pragma unroll
     for (uint32_t j = 0; j < smem_subtile_size; ++j) {
         const uint32_t b_j_offset = j * tile_width + start_k;
