@@ -89,7 +89,7 @@ __device__ void transpose_buffer(
     }
     __syncthreads();
     // Scalar store buffer back to SMEM transposed
-    const uint32_t dst_height = num_items / dst_width;
+    const uint32_t dst_height = num_items / dst_width + 1;
     for (uint32_t idx = threadIdx.x; idx < num_items / 4; idx += blockDim.x) {
         const uint32_t i = idx / dst_vec_width;
         const uint32_t j = (idx % dst_vec_width) * 4;
@@ -319,7 +319,7 @@ __device__ void matmul_tile(
             #pragma unroll
             for (uint32_t k = 0; k < subtile_size; ++k) {
                 const float tmp = local_b[b_j_offset + k];
-                const uint32_t a_i_offset = j * tile_height + start_i;
+                const uint32_t a_i_offset = j * (tile_height + 1) + start_i;
                 #pragma unroll
                 for (uint32_t i = 0; i < subtile_size; ++i) {
                     local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
@@ -341,7 +341,7 @@ __device__ void matmul_tile(
         #pragma unroll
         for (uint32_t k = 0; k < subtile_size; ++k) {
             const float tmp = local_b[b_j_offset + k];
-            const uint32_t a_i_offset = j * tile_height + start_i;
+            const uint32_t a_i_offset = j * (tile_height + 1) + start_i;
             #pragma unroll
             for (uint32_t i = 0; i < subtile_size; ++i) {
                 local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
@@ -371,7 +371,7 @@ __global__ void matmul_improved(
     // Setup the block's SRAM
     extern __shared__ float sram[];
     // Split the SRAM into a double buffer
-    constexpr uint32_t a_double_buffer_size = tile_height * smem_subtile_size;
+    constexpr uint32_t a_double_buffer_size = (tile_height + 1) * smem_subtile_size;
     constexpr uint32_t b_double_buffer_size = tile_width * smem_subtile_size;
     float *local_a = sram;
     float *local_a_stage = local_a + a_double_buffer_size;
@@ -421,7 +421,7 @@ void launch_matmul_improved(
     constexpr uint32_t smem_subtile_size = 2 * 32; // Tuning parameter
     // local_a: tile_height x smem_subtile_size
     // local_b: tile_width x smem_subtile_size
-    constexpr int smem_size_bytes = (tile_height + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
+    constexpr int smem_size_bytes = ((tile_height + 1) + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
 
     // Should we have separate kernels for diff matrix sizes? The tile size above won't utilize all SMs for small matrices
     CUDA_CHECK(cudaFuncSetAttribute(matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_bytes));
