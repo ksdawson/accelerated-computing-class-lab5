@@ -413,12 +413,12 @@ void launch_matmul_improved(
     constexpr uint32_t num_threads = 32;
 
     // Tile dimensions
-    constexpr uint32_t subtile_size = 4; // Tuning parameter
+    constexpr uint32_t subtile_size = 8; // Tuning parameter
     constexpr uint32_t tile_height = num_warps * subtile_size;
     constexpr uint32_t tile_width = num_threads * subtile_size;
 
     // SMEM dimensions
-    constexpr uint32_t smem_subtile_size = 2 * 32; // Tuning parameter
+    constexpr uint32_t smem_subtile_size = 1 * 32; // Tuning parameter
     // local_a: tile_height x smem_subtile_size
     // local_b: tile_width x smem_subtile_size
     constexpr int smem_size_bytes = ((tile_height + 1) + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
