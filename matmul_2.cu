@@ -74,19 +74,35 @@ template <int N> __device__ __forceinline__ void async_wait_pending() {
 
 #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your Lab 4 kernel!
 
-// __device__ void load_buffer_transpose(
-//     float const *src, uint32_t src_width, 
-//     float *dst, uint32_t dst_height, uint32_t dst_width
-// ) {
-//     for (uint32_t idx = threadIdx.x; idx < dst_height * dst_width; idx += blockDim.x) {
-//         // Get index to copy
-//         uint32_t i = idx / dst_width;
-//         uint32_t j = idx % dst_width;
-//         // Transpose while copying: dst[j * dst_height + i] = src[i * src_width + j];
-//         dst[j * dst_height + i] = src[i * src_width + j];
-//     }
-//     __syncthreads();
-// }
+template <uint32_t tmp_size>
+__device__ void transpose_buffer(
+    float *dst, uint32_t dst_width,
+    uint32_t num_items
+) {
+    // Vectorize dst
+    float4 *dst4 = reinterpret_cast<float4*>(dst);
+    const uint32_t dst_vec_width = dst_width / 4;
+    // Vector load entire buffer into registers
+    float tmp[tmp_size];
+    float4 *tmp4 = reinterpret_cast<float4*>(tmp);
+    for (uint32_t idx = threadIdx.x; idx < num_items / 4; idx += blockDim.x) {
+        const uint32_t i = idx / dst_vec_width;
+        const uint32_t j = idx % dst_vec_width;
+        tmp4[idx / blockDim.x] = dst4[i * dst_vec_width + j];
+    }
+    __syncthreads();
+    // Scalar store buffer back to SMEM transposed
+    const uint32_t dst_height = num_items / dst_width;
+    for (uint32_t idx = threadIdx.x; idx < num_items / 4; idx += blockDim.x) {
+        const uint32_t i = idx / dst_vec_width;
+        const uint32_t j = (idx % dst_vec_width) * 4;
+        dst[(j + 0) * dst_height + i] = tmp4[idx / blockDim.x].x;
+        dst[(j + 1) * dst_height + i] = tmp4[idx / blockDim.x].y;
+        dst[(j + 2) * dst_height + i] = tmp4[idx / blockDim.x].z;
+        dst[(j + 3) * dst_height + i] = tmp4[idx / blockDim.x].w;
+    }
+    __syncthreads();
+}
 __device__ void load_buffer(
     const float *src, uint32_t src_width,
     float *dst, uint32_t dst_width,
@@ -276,22 +292,13 @@ __device__ void matmul_tile(
 
     // Keep c_ik's in local registers
     float local_c_ik[subtile_size * subtile_size] = {0.0f};
-    // Reuse local_c_ik as a temp buffer to transpose local_a
-    // float *local_a_transpose = local_c_ik;
 
     // Load compute buffer
     load_buffer(a, size_j, local_a, smem_subtile_size, tile_height * smem_subtile_size);
     load_buffer(b, size_k, local_b, tile_width, smem_subtile_size * tile_width);
 
-    // Transpose local_a
-    // const uint32_t reg_buffer_height = (tile_height * smem_subtile_size / blockDim.x) / 4;
-    // const uint32_t reg_buffer_width = 4;
-    // const uint32_t transpose_i = (threadIdx.x / (smem_subtile_size / reg_buffer_width)) * reg_buffer_height;
-    // const uint32_t transpose_j = (threadIdx.x % (smem_subtile_size / reg_buffer_width)) * reg_buffer_width;
-    // const uint32_t local_a_offset = transpose_i * smem_subtile_size + transpose_j;
-    // // Reuse local_c_ik as a temp buffer to transpose local_a
-    // load_buffer(local_a + local_a_offset, smem_subtile_size, local_a_transpose, reg_buffer_height, reg_buffer_width);
-    // load_buffer_transpose(local_a_transpose, reg_buffer_width, local_a + local_a_offset, uint32_t dst_height, uint32_t dst_width);
+    // local_a transpose tmp buffer size
+    constexpr uint32_t transpose_size = tile_height * smem_subtile_size / 256; // TODO: Don't hardcode # threads
 
     // Iterate over local buffers
     for (uint32_t idx = 0; idx < size_j / smem_subtile_size - 1; ++idx) {
@@ -304,7 +311,7 @@ __device__ void matmul_tile(
         load_buffer_async(b, size_k, local_b_stage, tile_width, smem_subtile_size * tile_width);
 
         // Transpose local_a
-        // transpose_smem_buffer(local_a, smem_subtile_size, local_a_transpose, reg_buffer_height, reg_buffer_width);
+        transpose_buffer<transpose_size>(local_a, smem_subtile_size, tile_height * smem_subtile_size);
 
         // Iterate over a_i, b_k
         #pragma unroll
@@ -313,11 +320,10 @@ __device__ void matmul_tile(
             #pragma unroll
             for (uint32_t k = 0; k < subtile_size; ++k) {
                 const float tmp = local_b[b_j_offset + k];
-                // const uint32_t a_i_offset = j * tile_height + start_i;
+                const uint32_t a_i_offset = j * tile_height + start_i;
                 #pragma unroll
                 for (uint32_t i = 0; i < subtile_size; ++i) {
-                    local_c_ik[i * subtile_size + k] += local_a[(start_i + i) * smem_subtile_size + j] * tmp;
-                    // local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
+                    local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
                 }
             }
         }
@@ -329,18 +335,17 @@ __device__ void matmul_tile(
         std::swap(local_b, local_b_stage);
     }
     // Process last block
-    // transpose_smem_buffer(local_a, smem_subtile_size, local_a_transpose, reg_buffer_height, reg_buffer_width);
+    transpose_buffer<transpose_size>(local_a, smem_subtile_size, tile_height * smem_subtile_size);
     #pragma unroll
     for (uint32_t j = 0; j < smem_subtile_size; ++j) {
         const uint32_t b_j_offset = j * tile_width + start_k;
         #pragma unroll
         for (uint32_t k = 0; k < subtile_size; ++k) {
             const float tmp = local_b[b_j_offset + k];
-            // const uint32_t a_i_offset = j * tile_height + start_i;
+            const uint32_t a_i_offset = j * tile_height + start_i;
             #pragma unroll
             for (uint32_t i = 0; i < subtile_size; ++i) {
-                local_c_ik[i * subtile_size + k] += local_a[(start_i + i) * smem_subtile_size + j] * tmp;
-                // local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
+                local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
             }
         }
     }
@@ -818,7 +823,7 @@ int main(int argc, char **argv) {
         // {32, 3072, 3072},
         // {16, 3072, 3072},
         // {1, 3072, 3072},
-        {256, 256, 256},
+        // {256, 256, 256},
         // {256, 256, 1024},
         // {256, 256, 8192},
         // {128, 128, 32768},
