@@ -148,7 +148,7 @@ __device__ void matmul_l1_reg_tile(
     float const *a, float const *b, float *c, // Matrices in GMEM
     float *local_a, float *local_b, float *local_a_stage, float *local_b_stage // Matrices in SRAM
 ) {
-    // Each thread gets a c_ik block
+    // Each thread gets a c_ik block in the tile
     const uint32_t start_i = (threadIdx.x / (TW / CW)) * CH;
     const uint32_t start_k = (threadIdx.x % (TW / CW)) * CW;
 
@@ -184,8 +184,8 @@ __device__ void matmul_l1_reg_tile(
         }
 
         // Swap double buffers
-        __syncthreads();
         __pipeline_wait_prior(0);
+        __syncthreads();
         std::swap(local_a, local_a_stage);
         std::swap(local_b, local_b_stage);
     }
@@ -210,6 +210,9 @@ __device__ void matmul_l1_reg_tile(
         const uint32_t k = start_k + c_ik_idx % CW;
         c[i * size_k + k] = local_c_ik[c_ik_idx];
     }
+
+    // Make sure the whole tile is done before moving on
+    __syncthreads();
 }
 
 template <
@@ -242,8 +245,8 @@ __global__ void matmul_l1_reg(
         // Tile indices
         // uint32_t tile_i = idx / tiles_per_row; // Row major
         // uint32_t tile_k = idx % tiles_per_row;
-        const uint32_t tile_k = idx / tiles_per_col; // Col major
-        const uint32_t tile_i = idx % tiles_per_col;
+        uint32_t tile_k = idx / tiles_per_col; // Col major
+        uint32_t tile_i = idx % tiles_per_col;
 
         // Move buffers
         float const *tile_a = a + tile_i * TH * size_j;
