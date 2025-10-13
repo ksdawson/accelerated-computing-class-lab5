@@ -253,12 +253,12 @@ __global__ void matmul_l1_reg(
         float const *tile_b = b + tile_j * TW;
         float *tile_c = c + tile_i * TH * size_j + tile_j * TW;
 
-            matmul_l1_reg_tile<TH, TW, AH, AW, BH, BW, CH, CW>(
-                size_i, size_j, size_k,
-                tile_a, tile_b, tile_c,
-                local_a, local_b,
-                local_a_stage, local_b_stage
-            );
+        matmul_l1_reg_tile<TH, TW, AH, AW, BH, BW, CH, CW>(
+            size_i, size_j, size_k,
+            tile_a, tile_b, tile_c,
+            local_a, local_b,
+            local_a_stage, local_b_stage
+        );
     }
 }
 
@@ -295,7 +295,7 @@ void launch_matmul_l1_reg(
             48, 32, 32,
             32, 32, 32, 32, 32, 32, 1, 1
         >(size_i, size_j, size_k, a, b, c);
-    } else if (size_j = 3072) {
+    } else if (size_j == 3072) {
         if (size_i == 3072) {
             launch_specialized_kernel<
                 48, 32, 32,
@@ -341,102 +341,115 @@ void launch_matmul_l1_reg(
 
 namespace matmul_improved {
 
-template <uint32_t tile_height, uint32_t tile_width, uint32_t subtile_size, uint32_t smem_subtile_size>
+template <
+    uint32_t TH, uint32_t TW, // SM tile size
+    uint32_t AH, uint32_t AW, // A in SMEM tile size
+    uint32_t BH, uint32_t BW, // B in SMEM tile size
+    uint32_t CH, uint32_t CW  // C in registers tile size
+>
 __device__ void matmul_tile(
     const uint32_t size_i, const uint32_t size_j, const uint32_t size_k, // Matrix dimensions
     float const *a, float const *b, float *c, // Matrices in GMEM
     float *local_a, float *local_b, float *local_a_stage, float *local_b_stage // Matrices in SMEM
 ) {
-    // Each thread gets a c_ik block
-    const uint32_t start_i = (threadIdx.x / (tile_width / subtile_size)) * subtile_size;
-    const uint32_t start_k = (threadIdx.x % (tile_width / subtile_size)) * subtile_size;
+    // Each thread gets a c_ij block in the tile
+    const uint32_t start_i = (threadIdx.x / (TW / CW)) * CH;
+    const uint32_t start_j = (threadIdx.x % (TW / CW)) * CW;
 
     // Keep c_ik's in local registers
-    float local_c_ik[subtile_size * subtile_size] = {0.0f};
+    float local_c_ik[CH * CW] = {0.0f};
 
     // Load compute buffer
-    load_buffer(a, size_j, local_a, smem_subtile_size, tile_height * smem_subtile_size);
-    load_buffer(b, size_k, local_b, tile_width, smem_subtile_size * tile_width);
+    load_buffer(a, size_k, local_a, AW, AH * AW);
+    load_buffer(b, size_j, local_b, BW, BH * BW);
 
     // local_a transpose tmp buffer
-    constexpr uint32_t transpose_size = tile_height * smem_subtile_size / 256; // TODO: Don't hardcode # threads
+    constexpr uint32_t transpose_size = AH * AW / 256; // TODO: Don't hardcode # threads
     float tmp[transpose_size];
     float4 *tmp4 = reinterpret_cast<float4*>(tmp);
 
     // Iterate over local buffers
-    for (uint32_t idx = 0; idx < size_j / smem_subtile_size - 1; ++idx) {
+    for (uint32_t idx = 0; idx < size_k / AW - 1; ++idx) {
         // Move global buffers
-        a += smem_subtile_size;
-        b += smem_subtile_size * size_k;
+        a += AW;
+        b += BH * size_j;
 
         // Load stage buffer
-        load_buffer_async(a, size_j, local_a_stage, smem_subtile_size, tile_height * smem_subtile_size);
-        load_buffer_async(b, size_k, local_b_stage, tile_width, smem_subtile_size * tile_width);
+        load_buffer_async(a, size_k, local_a_stage, AW, AH * AW);
+        load_buffer_async(b, size_j, local_b_stage, BW, BH * BW);
 
         // Transpose local_a
-        transpose_buffer(local_a, smem_subtile_size, tile_height * smem_subtile_size, tmp4);
+        transpose_buffer(local_a, AW, AH * AW, tmp4);
 
         // Iterate over a_i, b_k
         #pragma unroll
-        for (uint32_t j = 0; j < smem_subtile_size; ++j) {
-            const uint32_t b_j_offset = j * tile_width + start_k;
+        for (uint32_t k = 0; k < AW; ++k) {
+            const uint32_t b_k_offset = k * BW + start_j;
             #pragma unroll
-            for (uint32_t k = 0; k < subtile_size; ++k) {
-                const float tmp = local_b[b_j_offset + k];
-                const uint32_t a_i_offset = j * (tile_height + 1) + start_i;
+            for (uint32_t j = 0; j < CW; ++j) {
+                const float tmp = local_b[b_k_offset + j];
+                const uint32_t a_i_offset = k * (AH + 1) + start_i;
                 #pragma unroll
-                for (uint32_t i = 0; i < subtile_size; ++i) {
-                    local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
+                for (uint32_t i = 0; i < CH; ++i) {
+                    local_c_ik[i * CW + j] += local_a[a_i_offset + i] * tmp;
                 }
             }
         }
 
         // Swap double buffers
-        __syncthreads();
         __pipeline_wait_prior(0);
+        __syncthreads();
         std::swap(local_a, local_a_stage);
         std::swap(local_b, local_b_stage);
     }
     // Process last block
-    transpose_buffer(local_a, smem_subtile_size, tile_height * smem_subtile_size, tmp4);
+    transpose_buffer(local_a, AW, AH * AW, tmp4);
     #pragma unroll
-    for (uint32_t j = 0; j < smem_subtile_size; ++j) {
-        const uint32_t b_j_offset = j * tile_width + start_k;
+    for (uint32_t k = 0; k < AW; ++k) {
+        const uint32_t b_k_offset = k * BW + start_j;
         #pragma unroll
-        for (uint32_t k = 0; k < subtile_size; ++k) {
-            const float tmp = local_b[b_j_offset + k];
-            const uint32_t a_i_offset = j * (tile_height + 1) + start_i;
+        for (uint32_t j = 0; j < CW; ++j) {
+            const float tmp = local_b[b_k_offset + j];
+            const uint32_t a_i_offset = k * (AH + 1) + start_i;
             #pragma unroll
-            for (uint32_t i = 0; i < subtile_size; ++i) {
-                local_c_ik[i * subtile_size + k] += local_a[a_i_offset + i] * tmp;
+            for (uint32_t i = 0; i < CH; ++i) {
+                local_c_ik[i * CW + j] += local_a[a_i_offset + i] * tmp;
             }
         }
     }
 
     // Write back to main memory at the end
     #pragma unroll
-    for (uint32_t c_ik_idx = 0; c_ik_idx < subtile_size * subtile_size; ++c_ik_idx) {
-        const uint32_t i = start_i + c_ik_idx / subtile_size;
-        const uint32_t k = start_k + c_ik_idx % subtile_size;
-        c[i * size_k + k] = local_c_ik[c_ik_idx];
+    for (uint32_t c_ik_idx = 0; c_ik_idx < CH * CW; ++c_ik_idx) {
+        const uint32_t i = start_i + c_ik_idx / CW;
+        const uint32_t j = start_j + c_ik_idx % CW;
+        c[i * size_j + j] = local_c_ik[c_ik_idx];
     }
+
+    // Make sure the whole tile is done before moving on
+    __syncthreads();
 }
 
-template <uint32_t tile_height, uint32_t tile_width, uint32_t subtile_size, uint32_t smem_subtile_size>
+template <
+    uint32_t TH, uint32_t TW, // SM tile size
+    uint32_t AH, uint32_t AW, // A in SMEM tile size
+    uint32_t BH, uint32_t BW, // B in SMEM tile size
+    uint32_t CH, uint32_t CW  // C in registers tile size
+>
 __launch_bounds__(256)
 __global__ void matmul_improved(
     const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a,  float const *b, float *c
 ) {
     // Grid dimensions
-    const uint32_t tiles_per_row = size_k / tile_width;
-    const uint32_t tiles_per_col = size_i / tile_height;
+    const uint32_t tiles_per_row = size_j / TW;
+    const uint32_t tiles_per_col = size_i / TH;
 
     // Setup the block's SRAM
     extern __shared__ float sram[];
     // Split the SRAM into a double buffer
-    constexpr uint32_t a_double_buffer_size = (tile_height + 1) * smem_subtile_size;
-    constexpr uint32_t b_double_buffer_size = tile_width * smem_subtile_size;
+    constexpr uint32_t a_double_buffer_size = (AH + 1) * AW;
+    constexpr uint32_t b_double_buffer_size = BH * BW;
     float *local_a = sram;
     float *local_a_stage = local_a + a_double_buffer_size;
     float *local_b = local_a_stage + a_double_buffer_size;
@@ -446,16 +459,16 @@ __global__ void matmul_improved(
     for (uint32_t idx = blockIdx.x; idx < tiles_per_col * tiles_per_row; idx += gridDim.x) {
         // Tile indices
         uint32_t tile_i = idx / tiles_per_row; // Row major
-        uint32_t tile_k = idx % tiles_per_row;
-        // const uint32_t tile_k = idx / tiles_per_col; // Col major
-        // const uint32_t tile_i = idx % tiles_per_col;
+        uint32_t tile_j = idx % tiles_per_row;
+        // uint32_t tile_j = idx / tiles_per_col; // Col major
+        // uint32_t tile_i = idx % tiles_per_col;
 
         // Move buffers
-        float const *tile_a = a + tile_i * tile_height * size_j;
-        float const *tile_b = b + tile_k * tile_width;
-        float *tile_c = c + tile_i * tile_height * size_k + tile_k * tile_width;
+        float const *tile_a = a + tile_i * TH * size_k;
+        float const *tile_b = b + tile_j * TW;
+        float *tile_c = c + tile_i * TH * size_j + tile_j * TW;
 
-        matmul_tile<tile_height, tile_width, subtile_size, smem_subtile_size>(
+        matmul_tile<TH, TW, AH, AW, BH, BW, CH, CW>(
             size_i, size_j, size_k,
             tile_a, tile_b, tile_c,
             local_a, local_b,
@@ -471,25 +484,25 @@ void launch_matmul_improved(
     float const *a,
     float const *b,
     float *c) {
-    // // Thread block dimensions
-    // constexpr uint32_t num_blocks = 48;
-    // constexpr uint32_t num_warps = 8; // Tuning parameter
-    // constexpr uint32_t num_threads = 32;
+    // Thread block dimensions
+    constexpr uint32_t num_blocks = 48;
+    constexpr uint32_t num_warps = 8; // Tuning parameter
+    constexpr uint32_t num_threads = 32;
 
-    // // Tile dimensions
-    // constexpr uint32_t subtile_size = 8; // Tuning parameter
-    // constexpr uint32_t tile_height = num_warps * subtile_size;
-    // constexpr uint32_t tile_width = num_threads * subtile_size;
+    // Tile dimensions
+    constexpr uint32_t subtile_size = 8; // Tuning parameter
+    constexpr uint32_t tile_height = num_warps * subtile_size;
+    constexpr uint32_t tile_width = num_threads * subtile_size;
 
-    // // SMEM dimensions
-    // constexpr uint32_t smem_subtile_size = 1 * 32; // Tuning parameter
-    // // local_a: tile_height x smem_subtile_size
-    // // local_b: tile_width x smem_subtile_size
-    // constexpr int smem_size_bytes = ((tile_height + 1) + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
+    // SMEM dimensions
+    constexpr uint32_t smem_subtile_size = 1 * 32; // Tuning parameter
+    // local_a: tile_height x smem_subtile_size
+    // local_b: tile_width x smem_subtile_size
+    constexpr int smem_size_bytes = ((tile_height + 1) + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
 
-    // // Should we have separate kernels for diff matrix sizes? The tile size above won't utilize all SMs for small matrices
-    // CUDA_CHECK(cudaFuncSetAttribute(matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_bytes));
-    // matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size><<<num_blocks, num_warps * num_threads, smem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+    // Should we have separate kernels for diff matrix sizes? The tile size above won't utilize all SMs for small matrices
+    CUDA_CHECK(cudaFuncSetAttribute(matmul_improved<tile_height, tile_width, tile_height, smem_subtile_size, smem_subtile_size, tile_width, subtile_size, subtile_size>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_bytes));
+    matmul_improved<tile_height, tile_width, tile_height, smem_subtile_size, smem_subtile_size, tile_width, subtile_size, subtile_size><<<num_blocks, num_warps * num_threads, smem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
 }
 
 }; // namespace matmul_improved
@@ -901,17 +914,17 @@ int main(int argc, char **argv) {
 
     auto configs = std::vector<BenchmarkConfig>{
         {3072, 3072, 3072},
-        {512, 3072, 3072},
-        {256, 3072, 3072},
-        {128, 3072, 3072},
-        {64, 3072, 3072},
-        {32, 3072, 3072},
-        {16, 3072, 3072},
-        {1, 3072, 3072},
-        {256, 256, 256},
-        {256, 256, 1024},
-        {256, 256, 8192},
-        {128, 128, 32768},
+        // {512, 3072, 3072},
+        // {256, 3072, 3072},
+        // {128, 3072, 3072},
+        // {64, 3072, 3072},
+        // {32, 3072, 3072},
+        // {16, 3072, 3072},
+        // {1, 3072, 3072},
+        // {256, 256, 256},
+        // {256, 256, 1024},
+        // {256, 256, 8192},
+        // {128, 128, 32768},
     };
     auto data = read_test_data(test_data_dir, configs);
     run_all_impls(Phase::WARMUP, data, configs);
