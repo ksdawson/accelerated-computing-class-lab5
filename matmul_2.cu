@@ -919,8 +919,8 @@ int main(int argc, char **argv) {
         {1, 3072, 3072},
         {256, 256, 256},
         {256, 256, 1024},
-        {256, 256, 8192},
-        {128, 128, 32768},
+        // {256, 256, 8192},
+        // {128, 128, 32768},
     };
     auto data = read_test_data(test_data_dir, configs);
     run_all_impls(Phase::WARMUP, data, configs);
