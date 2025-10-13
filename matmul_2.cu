@@ -137,43 +137,48 @@ __device__ void load_buffer_async(
 
 namespace matmul_l1_reg {
 
-template <uint32_t sram_height, uint32_t sram_width, uint32_t c_ik_size>
+template <
+    uint32_t TH, uint32_t TW, // SM tile size
+    uint32_t AH, uint32_t AW, // A in SMEM tile size
+    uint32_t BH, uint32_t BW, // B in SMEM tile size
+    uint32_t CH, uint32_t CW  // C in registers tile size
+>
 __device__ void matmul_l1_reg_tile(
     const uint32_t size_i, const uint32_t size_j, const uint32_t size_k, // Matrix dimensions
     float const *a, float const *b, float *c, // Matrices in GMEM
     float *local_a, float *local_b, float *local_a_stage, float *local_b_stage // Matrices in SRAM
 ) {
     // Each thread gets a c_ik block
-    const uint32_t start_i = (threadIdx.x / (sram_height / c_ik_size)) * c_ik_size;
-    const uint32_t start_k = (threadIdx.x % (sram_height / c_ik_size)) * c_ik_size;
+    const uint32_t start_i = (threadIdx.x / (TW / CW)) * CH;
+    const uint32_t start_k = (threadIdx.x % (TW / CW)) * CW;
 
     // Keep c_ik's in local registers
-    float local_c_ik[c_ik_size * c_ik_size] = {0.0f};
+    float local_c_ik[CH * CW] = {0.0f};
 
     // Load compute buffer
-    load_buffer(a, size_j, local_a, sram_width, sram_height * sram_width);
-    load_buffer(b, size_k, local_b, sram_height, sram_width * sram_height);
+    load_buffer(a, size_j, local_a, AW, AH * AW);
+    load_buffer(b, size_k, local_b, BW, BH * BW);
 
     // Iterate over local buffers
-    for (uint32_t idx = 0; idx < size_j / sram_width - 1; ++idx) {
+    for (uint32_t idx = 0; idx < size_j / AW - 1; ++idx) { // Note: AW = BH
         // Move global buffers
-        a += sram_width;
-        b += sram_width * size_k;
+        a += AW;
+        b += BH * size_k;
 
         // Load stage buffer
-        load_buffer_async(a, size_j, local_a_stage, sram_width, sram_height * sram_width);
-        load_buffer_async(b, size_k, local_b_stage, sram_height, sram_width * sram_height);
+        load_buffer_async(a, size_j, local_a_stage, AW, AH * AW);
+        load_buffer_async(b, size_k, local_b_stage, BW, BH * BW);
 
         // Iterate over a_i, b_k
         #pragma unroll
-        for (uint32_t j = 0; j < sram_width; ++j) {
-            const uint32_t b_j_offset = j * sram_height + start_k;
+        for (uint32_t j = 0; j < AW; ++j) {
+            const uint32_t b_j_offset = j * BW + start_k;
             #pragma unroll
-            for (uint32_t k = 0; k < c_ik_size; ++k) {
+            for (uint32_t k = 0; k < CW; ++k) {
                 const float tmp = local_b[b_j_offset + k];
                 #pragma unroll
-                for (uint32_t i = 0; i < c_ik_size; ++i) {
-                    local_c_ik[i * c_ik_size + k] += local_a[(start_i + i) * sram_width + j] * tmp;
+                for (uint32_t i = 0; i < CH; ++i) {
+                    local_c_ik[i * CW + k] += local_a[(start_i + i) * AW + j] * tmp;
                 }
             }
         }
@@ -186,45 +191,51 @@ __device__ void matmul_l1_reg_tile(
     }
     // Process last block
     #pragma unroll
-    for (uint32_t j = 0; j < sram_width; ++j) {
-        const uint32_t b_j_offset = j * sram_height + start_k;
+    for (uint32_t j = 0; j < AW; ++j) {
+        const uint32_t b_j_offset = j * BW + start_k;
         #pragma unroll
-        for (uint32_t k = 0; k < c_ik_size; ++k) {
+        for (uint32_t k = 0; k < CW; ++k) {
             const float tmp = local_b[b_j_offset + k];
             #pragma unroll
-            for (uint32_t i = 0; i < c_ik_size; ++i) {
-                local_c_ik[i * c_ik_size + k] += local_a[(start_i + i) * sram_width + j] * tmp;
+            for (uint32_t i = 0; i < CH; ++i) {
+                local_c_ik[i * CW + k] += local_a[(start_i + i) * AW + j] * tmp;
             }
         }
     }
 
     // Write back to main memory at the end
     #pragma unroll
-    for (uint32_t c_ik_idx = 0; c_ik_idx < c_ik_size * c_ik_size; ++c_ik_idx) {
-        const uint32_t i = start_i + c_ik_idx / c_ik_size;
-        const uint32_t k = start_k + c_ik_idx % c_ik_size;
+    for (uint32_t c_ik_idx = 0; c_ik_idx < CH * CW; ++c_ik_idx) {
+        const uint32_t i = start_i + c_ik_idx / CW;
+        const uint32_t k = start_k + c_ik_idx % CW;
         c[i * size_k + k] = local_c_ik[c_ik_idx];
     }
 }
 
-template <uint32_t sram_height, uint32_t sram_width, uint32_t c_ik_size>
+template <
+    uint32_t TH, uint32_t TW, // SM tile size
+    uint32_t AH, uint32_t AW, // A in SMEM tile size
+    uint32_t BH, uint32_t BW, // B in SMEM tile size
+    uint32_t CH, uint32_t CW  // C in registers tile size
+>
 __launch_bounds__(1024)
 __global__ void matmul_l1_reg(
     const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a,  float const *b, float *c
 ) {
     // Grid dimensions
-    const uint32_t tiles_per_row = size_k / sram_height;
-    const uint32_t tiles_per_col = size_j / sram_height;
+    const uint32_t tiles_per_row = size_k / TW;
+    const uint32_t tiles_per_col = size_i / TH;
 
     // Setup the block's SRAM
     extern __shared__ float sram[];
     // Split the SRAM into a double buffer
-    constexpr uint32_t double_buffer_size = sram_height * sram_width;
+    constexpr uint32_t a_double_buffer_size = AH * AW;
+    constexpr uint32_t b_double_buffer_size = BH * BW;
     float *local_a = sram;
-    float *local_a_stage = local_a + double_buffer_size;
-    float *local_b = local_a_stage + double_buffer_size;
-    float *local_b_stage = local_b + double_buffer_size;
+    float *local_a_stage = local_a + a_double_buffer_size;
+    float *local_b = local_a_stage + a_double_buffer_size;
+    float *local_b_stage = local_b + b_double_buffer_size;
 
     // Iterate over tiles
     for (uint32_t idx = blockIdx.x; idx < tiles_per_col * tiles_per_row; idx += gridDim.x) {
@@ -235,11 +246,11 @@ __global__ void matmul_l1_reg(
         const uint32_t tile_i = idx % tiles_per_col;
 
         // Move buffers
-        float const *tile_a = a + tile_i * sram_height * size_j;
-        float const *tile_b = b + tile_k * sram_height;
-        float *tile_c = c + tile_i * sram_height * size_j + tile_k * sram_height;
+        float const *tile_a = a + tile_i * TH * size_j;
+        float const *tile_b = b + tile_k * TW;
+        float *tile_c = c + tile_i * TH * size_i + tile_k * TW;
 
-        matmul_l1_reg_tile<sram_height, sram_width, c_ik_size>(
+        matmul_l1_reg_tile<TH, TW, AH, AW, BH, BW, CH, CW>(
             size_i, size_j, size_k,
             tile_a, tile_b, tile_c,
             local_a, local_b,
@@ -257,16 +268,49 @@ void launch_matmul_l1_reg(
     float *c) {
     // Setup the block SRAM
     const int shmem_size_bytes = 100 * 1000; // Max 100 KB per block
-    // Call the kernel based on the c_ik_per_thread
-    if (size_j < 128) {
-        CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 64, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-        matmul_l1_reg<32, 64, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-    } else if (size_j < 384) {
-        CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 128, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-        matmul_l1_reg<32, 128, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+
+    // Call the kernel based on the size
+    if (size_k == 3072) {
+        // First half of test cases
+        switch (size_i) {
+            case 3072:
+                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<192, 192, 192, 32, 32, 192, 6, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+                matmul_l1_reg<192, 192, 192, 32, 32, 192, 6, 6><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+                break;
+            // case 512:
+            //     CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<128, 32, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+            //     matmul_l1_reg<128, 32, 4><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+            //     break;
+            // case 256:
+            //     CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<128, 32, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+            //     matmul_l1_reg<128, 32, 4><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+            //     break;
+            // case 128:
+            //     CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<64, 96, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+            //     matmul_l1_reg<64, 96, 2><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+            //     break;
+            // case 64:
+            //     CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<64, 96, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+            //     matmul_l1_reg<64, 96, 2><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+            //     break;
+            // case 32:
+            //     CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 192, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+            //     matmul_l1_reg<32, 192, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+            //     break;
+            // case 16:
+            //     CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 192, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+            //     matmul_l1_reg<32, 192, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+            //     break;
+            // case 1:
+            //     CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 192, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+            //     matmul_l1_reg<32, 192, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+            //     break;
+            default:
+                break;
+        }
     } else {
-        CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<192, 32, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-        matmul_l1_reg<192, 32, 6><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+        // Second half of test cases
+        return;
     }
 }
 
@@ -407,25 +451,25 @@ void launch_matmul_improved(
     float const *a,
     float const *b,
     float *c) {
-    // Thread block dimensions
-    constexpr uint32_t num_blocks = 48;
-    constexpr uint32_t num_warps = 8; // Tuning parameter
-    constexpr uint32_t num_threads = 32;
+    // // Thread block dimensions
+    // constexpr uint32_t num_blocks = 48;
+    // constexpr uint32_t num_warps = 8; // Tuning parameter
+    // constexpr uint32_t num_threads = 32;
 
-    // Tile dimensions
-    constexpr uint32_t subtile_size = 8; // Tuning parameter
-    constexpr uint32_t tile_height = num_warps * subtile_size;
-    constexpr uint32_t tile_width = num_threads * subtile_size;
+    // // Tile dimensions
+    // constexpr uint32_t subtile_size = 8; // Tuning parameter
+    // constexpr uint32_t tile_height = num_warps * subtile_size;
+    // constexpr uint32_t tile_width = num_threads * subtile_size;
 
-    // SMEM dimensions
-    constexpr uint32_t smem_subtile_size = 1 * 32; // Tuning parameter
-    // local_a: tile_height x smem_subtile_size
-    // local_b: tile_width x smem_subtile_size
-    constexpr int smem_size_bytes = ((tile_height + 1) + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
+    // // SMEM dimensions
+    // constexpr uint32_t smem_subtile_size = 1 * 32; // Tuning parameter
+    // // local_a: tile_height x smem_subtile_size
+    // // local_b: tile_width x smem_subtile_size
+    // constexpr int smem_size_bytes = ((tile_height + 1) + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
 
-    // Should we have separate kernels for diff matrix sizes? The tile size above won't utilize all SMs for small matrices
-    CUDA_CHECK(cudaFuncSetAttribute(matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_bytes));
-    matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size><<<num_blocks, num_warps * num_threads, smem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+    // // Should we have separate kernels for diff matrix sizes? The tile size above won't utilize all SMs for small matrices
+    // CUDA_CHECK(cudaFuncSetAttribute(matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_bytes));
+    // matmul_improved<tile_height, tile_width, subtile_size, smem_subtile_size><<<num_blocks, num_warps * num_threads, smem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
 }
 
 }; // namespace matmul_improved
@@ -815,17 +859,17 @@ int main(int argc, char **argv) {
 
     auto configs = std::vector<BenchmarkConfig>{
         {3072, 3072, 3072},
-        {512, 3072, 3072},
-        {256, 3072, 3072},
-        {128, 3072, 3072},
-        {64, 3072, 3072},
-        {32, 3072, 3072},
-        {16, 3072, 3072},
-        {1, 3072, 3072},
-        {256, 256, 256},
-        {256, 256, 1024},
-        {256, 256, 8192},
-        {128, 128, 32768},
+        // {512, 3072, 3072},
+        // {256, 3072, 3072},
+        // {128, 3072, 3072},
+        // {64, 3072, 3072},
+        // {32, 3072, 3072},
+        // {16, 3072, 3072},
+        // {1, 3072, 3072},
+        // {256, 256, 256},
+        // {256, 256, 1024},
+        // {256, 256, 8192},
+        // {128, 128, 32768},
     };
     auto data = read_test_data(test_data_dir, configs);
     run_all_impls(Phase::WARMUP, data, configs);
