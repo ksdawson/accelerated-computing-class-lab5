@@ -148,37 +148,37 @@ __device__ void matmul_l1_reg_tile(
     float const *a, float const *b, float *c, // Matrices in GMEM
     float *local_a, float *local_b, float *local_a_stage, float *local_b_stage // Matrices in SRAM
 ) {
-    // Each thread gets a c_ik block in the tile
+    // Each thread gets a c_ij block in the tile
     const uint32_t start_i = (threadIdx.x / (TW / CW)) * CH;
-    const uint32_t start_k = (threadIdx.x % (TW / CW)) * CW;
+    const uint32_t start_j = (threadIdx.x % (TW / CW)) * CW;
 
     // Keep c_ik's in local registers
     float local_c_ik[CH * CW] = {0.0f};
 
     // Load compute buffer
-    load_buffer(a, size_j, local_a, AW, AH * AW);
-    load_buffer(b, size_k, local_b, BW, BH * BW);
+    load_buffer(a, size_k, local_a, AW, AH * AW);
+    load_buffer(b, size_j, local_b, BW, BH * BW);
 
     // Iterate over local buffers
-    for (uint32_t idx = 0; idx < size_j / AW - 1; ++idx) { // Note: AW = BH
+    for (uint32_t idx = 0; idx < size_k / AW - 1; ++idx) { // Note: AW = BH
         // Move global buffers
         a += AW;
-        b += BH * size_k;
+        b += BH * size_j;
 
         // Load stage buffer
-        load_buffer_async(a, size_j, local_a_stage, AW, AH * AW);
-        load_buffer_async(b, size_k, local_b_stage, BW, BH * BW);
+        load_buffer_async(a, size_k, local_a_stage, AW, AH * AW);
+        load_buffer_async(b, size_j, local_b_stage, BW, BH * BW);
 
         // Iterate over a_i, b_k
         #pragma unroll
-        for (uint32_t j = 0; j < AW; ++j) {
-            const uint32_t b_j_offset = j * BW + start_k;
+        for (uint32_t k = 0; k < AW; ++k) {
+            const uint32_t b_k_offset = k * BW + start_j;
             #pragma unroll
-            for (uint32_t k = 0; k < CW; ++k) {
-                const float tmp = local_b[b_j_offset + k];
+            for (uint32_t j = 0; j < CW; ++j) {
+                const float tmp = local_b[b_k_offset + j];
                 #pragma unroll
                 for (uint32_t i = 0; i < CH; ++i) {
-                    local_c_ik[i * CW + k] += local_a[(start_i + i) * AW + j] * tmp;
+                    local_c_ik[i * CW + j] += local_a[(start_i + i) * AW + k] * tmp;
                 }
             }
         }
@@ -191,14 +191,14 @@ __device__ void matmul_l1_reg_tile(
     }
     // Process last block
     #pragma unroll
-    for (uint32_t j = 0; j < AW; ++j) {
-        const uint32_t b_j_offset = j * BW + start_k;
+    for (uint32_t k = 0; k < AW; ++k) {
+        const uint32_t b_k_offset = k * BW + start_j;
         #pragma unroll
-        for (uint32_t k = 0; k < CW; ++k) {
-            const float tmp = local_b[b_j_offset + k];
+        for (uint32_t j = 0; j < CW; ++j) {
+            const float tmp = local_b[b_k_offset + j];
             #pragma unroll
             for (uint32_t i = 0; i < CH; ++i) {
-                local_c_ik[i * CW + k] += local_a[(start_i + i) * AW + j] * tmp;
+                local_c_ik[i * CW + j] += local_a[(start_i + i) * AW + k] * tmp;
             }
         }
     }
@@ -207,8 +207,8 @@ __device__ void matmul_l1_reg_tile(
     #pragma unroll
     for (uint32_t c_ik_idx = 0; c_ik_idx < CH * CW; ++c_ik_idx) {
         const uint32_t i = start_i + c_ik_idx / CW;
-        const uint32_t k = start_k + c_ik_idx % CW;
-        c[i * size_k + k] = local_c_ik[c_ik_idx];
+        const uint32_t j = start_j + c_ik_idx % CW;
+        c[i * size_j + j] = local_c_ik[c_ik_idx];
     }
 
     // Make sure the whole tile is done before moving on
@@ -227,7 +227,7 @@ __global__ void matmul_l1_reg(
     float const *a,  float const *b, float *c
 ) {
     // Grid dimensions
-    const uint32_t tiles_per_row = size_k / TW;
+    const uint32_t tiles_per_row = size_j / TW;
     const uint32_t tiles_per_col = size_i / TH;
 
     // Setup the block's SRAM
@@ -244,21 +244,21 @@ __global__ void matmul_l1_reg(
     for (uint32_t idx = blockIdx.x; idx < tiles_per_col * tiles_per_row; idx += gridDim.x) {
         // Tile indices
         // uint32_t tile_i = idx / tiles_per_row; // Row major
-        // uint32_t tile_k = idx % tiles_per_row;
-        uint32_t tile_k = idx / tiles_per_col; // Col major
+        // uint32_t tile_j = idx % tiles_per_row;
+        uint32_t tile_j = idx / tiles_per_col; // Col major
         uint32_t tile_i = idx % tiles_per_col;
 
         // Move buffers
-        float const *tile_a = a + tile_i * TH * size_j;
-        float const *tile_b = b + tile_k * TW;
-        float *tile_c = c + tile_i * TH * size_k + tile_k * TW;
-        
-        matmul_l1_reg_tile<TH, TW, AH, AW, BH, BW, CH, CW>(
-            size_i, size_j, size_k,
-            tile_a, tile_b, tile_c,
-            local_a, local_b,
-            local_a_stage, local_b_stage
-        );
+        float const *tile_a = a + tile_i * TH * size_k;
+        float const *tile_b = b + tile_j * TW;
+        float *tile_c = c + tile_i * TH * size_j + tile_j * TW;
+
+            matmul_l1_reg_tile<TH, TW, AH, AW, BH, BW, CH, CW>(
+                size_i, size_j, size_k,
+                tile_a, tile_b, tile_c,
+                local_a, local_b,
+                local_a_stage, local_b_stage
+            );
     }
 }
 
@@ -269,47 +269,57 @@ void launch_matmul_l1_reg(
     float const *a,
     float const *b,
     float *c) {
+    // NOTE: (1) A is ixk (2) B is kxj (3) C is ixj
+
     // Call the kernel based on the size
     int shmem_size_bytes;
     if (size_k == 3072) {
         // First half of test cases
         switch (size_i) {
             case 3072:
+                // i,j,k = 3072,3072,3072
                 shmem_size_bytes = (192 * 32 + 32 * 192) * 2 * 4; // Double buffer of floats
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<192, 192, 192, 32, 32, 192, 6, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<192, 192, 192, 32, 32, 192, 6, 6><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 512:
+                // i,j,k = 512,3072,3072
                 shmem_size_bytes = (128 * 32 + 32 * 128) * 2 * 4;
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 256:
+                // i,j,k = 256,3072,3072
                 shmem_size_bytes = (128 * 32 + 32 * 128) * 2 * 4;
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 128:
+                // i,j,k = 128,3072,3072
                 shmem_size_bytes = (64 * 32 + 32 * 64) * 2 * 4;
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 64:
+                // i,j,k = 64,3072,3072
                 shmem_size_bytes = (64 * 32 + 32 * 64) * 2 * 4;
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 32:
+                // i,j,k = 32,3072,3072
                 shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 16:
+                // i,j,k = 16,3072,3072
                 shmem_size_bytes = (16 * 32 + 32 * 64) * 2 * 4;
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<16, 64, 16, 32, 32, 64, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<16, 64, 16, 32, 32, 64, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 1:
+                // i,j,k = 1,3072,3072
                 shmem_size_bytes = (1 * 32 + 32 * 64) * 2 * 4;
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<1, 64, 1, 32, 32, 64, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<1, 64, 1, 32, 32, 64, 1, 1><<<48, 2 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
@@ -321,24 +331,28 @@ void launch_matmul_l1_reg(
         // Second half of test cases
         switch (size_k) {
             case 256:
+                // i,j,k = 256,256,256
                 shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
                 CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
                 matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 1024:
-                shmem_size_bytes = (64 * 32 + 32 * 64) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+                // i,j,k = 256,256,1024
+                shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
+                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+                matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 8192:
-                shmem_size_bytes = (128 * 32 + 32 * 128) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+                // i,j,k = 256,256,8192
+                shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
+                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+                matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             case 32768:
-                shmem_size_bytes = (128 * 32 + 32 * 128) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+                // i,j,k = 128,128,32768
+                shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
+                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
+                matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
                 break;
             default:
                 break;
@@ -922,8 +936,8 @@ int main(int argc, char **argv) {
         {1, 3072, 3072},
         {256, 256, 256},
         {256, 256, 1024},
-        // {256, 256, 8192},
-        // {128, 128, 32768},
+        {256, 256, 8192},
+        {128, 128, 32768},
     };
     auto data = read_test_data(test_data_dir, configs);
     run_all_impls(Phase::WARMUP, data, configs);
