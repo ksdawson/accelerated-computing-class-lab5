@@ -262,6 +262,26 @@ __global__ void matmul_l1_reg(
     }
 }
 
+template <
+    uint32_t B, uint32_t W, uint32_t T, // Kernel dimensions
+    uint32_t TH, uint32_t TW, uint32_t AH, uint32_t AW, uint32_t BH, uint32_t BW, uint32_t CH, uint32_t CW  // Problem dimensions
+>
+void launch_specialized_kernel(
+    int32_t size_i, int32_t size_j, int32_t size_k,
+    float const *a, float const *b, float *c) {
+    // Set dynamic shared memory size
+    constexpr int shmem_size_bytes = (AH * AW + BH * BW) * 2 * sizeof(float); // Double buffer of floats
+    cudaFuncSetAttribute(
+        matmul_l1_reg<TH, TW, AH, AW, BH, BW, CH, CW>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        shmem_size_bytes
+    );
+    // Launch the kernel
+    matmul_l1_reg<TH, TW, AH, AW, BH, BW, CH, CW><<<B, W*T, shmem_size_bytes>>>(
+        size_i, size_j, size_k, a, b, c
+    );
+}
+
 void launch_matmul_l1_reg(
     int32_t size_i,
     int32_t size_j,
@@ -270,93 +290,47 @@ void launch_matmul_l1_reg(
     float const *b,
     float *c) {
     // NOTE: (1) A is ixk (2) B is kxj (3) C is ixj
-
-    // Call the kernel based on the size
-    int shmem_size_bytes;
-    if (size_k == 3072) {
-        // First half of test cases
-        switch (size_i) {
-            case 3072:
-                // i,j,k = 3072,3072,3072
-                shmem_size_bytes = (192 * 32 + 32 * 192) * 2 * 4; // Double buffer of floats
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<192, 192, 192, 32, 32, 192, 6, 6>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<192, 192, 192, 32, 32, 192, 6, 6><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 512:
-                // i,j,k = 512,3072,3072
-                shmem_size_bytes = (128 * 32 + 32 * 128) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 256:
-                // i,j,k = 256,3072,3072
-                shmem_size_bytes = (128 * 32 + 32 * 128) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<128, 128, 128, 32, 32, 128, 4, 4><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 128:
-                // i,j,k = 128,3072,3072
-                shmem_size_bytes = (64 * 32 + 32 * 64) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 64:
-                // i,j,k = 64,3072,3072
-                shmem_size_bytes = (64 * 32 + 32 * 64) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<64, 64, 64, 32, 32, 64, 2, 2><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 32:
-                // i,j,k = 32,3072,3072
-                shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 16:
-                // i,j,k = 16,3072,3072
-                shmem_size_bytes = (16 * 32 + 32 * 64) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<16, 64, 16, 32, 32, 64, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<16, 64, 16, 32, 32, 64, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 1:
-                // i,j,k = 1,3072,3072
-                shmem_size_bytes = (1 * 32 + 32 * 64) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<1, 64, 1, 32, 32, 64, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<1, 64, 1, 32, 32, 64, 1, 1><<<48, 2 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            default:
-                break;
+    if (size_j == 128 || size_j == 256) {
+        launch_specialized_kernel<
+            48, 32, 32,
+            32, 32, 32, 32, 32, 32, 1, 1
+        >(size_i, size_j, size_k, a, b, c);
+    } else if (size_j = 3072) {
+        if (size_i == 3072) {
+            launch_specialized_kernel<
+                48, 32, 32,
+                192, 192, 192, 32, 32, 192, 6, 6
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 512 || size_i == 256) {
+            launch_specialized_kernel<
+                48, 32, 32,
+                128, 128, 128, 32, 32, 128, 4, 4
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 128 || size_i == 64) {
+            launch_specialized_kernel<
+                48, 32, 32,
+                64, 64, 64, 32, 32, 64, 2, 2
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 32) { 
+            launch_specialized_kernel<
+                48, 32, 32,
+                32, 32, 32, 32, 32, 32, 1, 1
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 16) { 
+            launch_specialized_kernel<
+                48, 32, 32,
+                16, 64, 16, 32, 32, 64, 1, 1
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 1) { 
+            launch_specialized_kernel<
+                48, 2, 32,
+                1, 64, 1, 32, 32, 64, 1, 1
+            >(size_i, size_j, size_k, a, b, c);
+        } else {
+            return;
         }
     } else {
-        // Second half of test cases
-        switch (size_k) {
-            case 256:
-                // i,j,k = 256,256,256
-                shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 1024:
-                // i,j,k = 256,256,1024
-                shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 8192:
-                // i,j,k = 256,256,8192
-                shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            case 32768:
-                // i,j,k = 128,128,32768
-                shmem_size_bytes = (32 * 32 + 32 * 32) * 2 * 4;
-                CUDA_CHECK(cudaFuncSetAttribute(matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem_size_bytes));
-                matmul_l1_reg<32, 32, 32, 32, 32, 32, 1, 1><<<48, 32 * 32, shmem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
-                break;
-            default:
-                break;
-        }
+        return;
     }
 }
 
