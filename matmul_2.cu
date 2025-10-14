@@ -589,7 +589,7 @@ __device__ void matmul_tile(
     const uint32_t size_i, const uint32_t size_j, const uint32_t size_k, // Matrix dimensions
     float const *a, float const *b, float *reduce_c, // Matrices in GMEM
     float *local_a, float *local_b, float *local_a_stage, float *local_b_stage, // Matrices in SMEM
-    const uint32_t k
+    const uint32_t k_offset
 ) {
     // Each thread gets a c_ij block in the tile
     const uint32_t start_i = (threadIdx.x / (TW / CW)) * CH;
@@ -659,11 +659,13 @@ __device__ void matmul_tile(
     }
 
     // Write back to main memory at the end
+    const uint32_t reduce_j_offset = size_k / TD;
+    const uint32_t reduce_size_j = size_j * reduce_j_offset;
     #pragma unroll
     for (uint32_t c_ij_idx = 0; c_ij_idx < CH * CW; ++c_ij_idx) {
         const uint32_t i = start_i + c_ij_idx / CW;
         const uint32_t j = start_j + c_ij_idx % CW;
-        reduce_c[i * size_j + j * (size_k / TD) + k] = local_c_ij[c_ij_idx];
+        reduce_c[i * reduce_size_j + j * reduce_j_offset + k_offset] = local_c_ij[c_ij_idx];
     }
 
     // Make sure the whole tile is done before moving on
@@ -696,6 +698,10 @@ __global__ void matmul_improved(
     float *local_b = local_a_stage + a_double_buffer_size;
     float *local_b_stage = local_b + b_double_buffer_size;
 
+    // Conversions between c and reduce_c
+    const uint32_t reduce_j_offset = size_k / TD;
+    const uint32_t reduce_size_j = size_j * reduce_j_offset;
+
     // Iterate over tiles
     for (uint32_t idx = blockIdx.x; idx < tiles_per_i * tiles_per_j * tiles_per_k; idx += gridDim.x) {
         // Tile indices
@@ -706,7 +712,7 @@ __global__ void matmul_improved(
         // Move buffers
         float const *tile_a = a + tile_i * TH * size_k + tile_k * TD;
         float const *tile_b = b + tile_k * TD * size_j + tile_j * TW;
-        float *tile_reduce_c = reduce_c + tile_i * TH * size_j + tile_j * TW * (size_k / TD) + tile_k;
+        float *tile_reduce_c = reduce_c + tile_i * TH * reduce_size_j + tile_j * TW * reduce_j_offset + tile_k;
 
         matmul_tile<TH, TW, TD, AH, AW, BH, BW, CH, CW>(
             size_i, size_j, size_k,
@@ -724,15 +730,17 @@ __global__ void matmul_reduce(
     const uint32_t size_i, const uint32_t size_j, const uint32_t size_k,
     float *c, float *reduce_c
 ) {
+    const uint32_t reduce_j_offset = size_k / TD;
+    const uint32_t reduce_size_j = size_j * reduce_j_offset;
     for (uint32_t idx = threadIdx.x; idx < size_i * size_j; idx += blockDim.x) {
         // Load a c_ij array from GMEM
         const uint32_t i = idx / size_j;
         const uint32_t c_j = idx % size_j;
-        const uint32_t reduce_c_j = c_j * (size_k / TD);
+        const uint32_t reduce_c_j = c_j * reduce_j_offset;
         // TODO: Vectorize
         float c_ij = 0.0f;
-        for (uint32_t k = 0; k < size_k / TD; ++k) {
-            c_ij += reduce_c[i * size_j * (size_k / TD) + reduce_c_j + k];
+        for (uint32_t k = 0; k < reduce_j_offset; ++k) {
+            c_ij += reduce_c[i * reduce_size_j + reduce_c_j + k];
         }
         // Write back at the end
         c[i * size_j + c_j] = c_ij;
@@ -740,7 +748,7 @@ __global__ void matmul_reduce(
 }
 
 size_t get_workspace_size(int32_t size_i, int32_t size_j, int32_t size_k) {
-    return size_i * size_j * size_k/size_k * sizeof(float);
+    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 1536) * sizeof(float);
 }
 
 void launch_matmul_improved_reduce(
@@ -752,22 +760,27 @@ void launch_matmul_improved_reduce(
     float *c,       /* pointer to GPU memory */
     void *workspace /* pointer to GPU memory */
 ) {
-    // Calculate c_ij's
-    constexpr int shmem_size_bytes = ((64 + 1) * 32 + 32 * 256) * 2 * sizeof(float);
-    cudaFuncSetAttribute(
-        matmul_improved<64, 256, 3072, 64, 32, 32, 256, 8, 8>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        shmem_size_bytes
-    );
-    matmul_improved<64, 256, 3072, 64, 32, 32, 256, 8, 8><<<48, 8*32, shmem_size_bytes>>>(
-        size_i, size_j, size_k,
-        a, b, (float*)workspace
-    );
-    // Reduce c_ij's
-    matmul_reduce<3072><<<48, 32*32>>>(
-        size_i, size_j, size_k,
-        c, (float*)workspace
-    );
+    if (size_i == 3072 || size_i == 512 || size_i == 256) {
+        // Don't use the reduce method if ixj is large enough
+        matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
+    } else if (size_i == 128) {
+        constexpr int shmem_size_bytes = ((64 + 1) * 32 + 32 * 256) * 2 * sizeof(float);
+        cudaFuncSetAttribute(
+            matmul_improved<64, 256, 1536, 64, 32, 32, 256, 8, 8>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            shmem_size_bytes
+        );
+        matmul_improved<64, 256, 1536, 64, 32, 32, 256, 8, 8><<<48, 8*32, shmem_size_bytes>>>(
+            size_i, size_j, size_k,
+            a, b, (float*)workspace
+        );
+        matmul_reduce<1536><<<48, 32*32>>>(
+            size_i, size_j, size_k,
+            c, (float*)workspace
+        );
+    } else {
+        return;
+    }
 }
 
 }; // namespace matmul_improved_reduce
@@ -1153,9 +1166,9 @@ int main(int argc, char **argv) {
 
     auto configs = std::vector<BenchmarkConfig>{
         {3072, 3072, 3072},
-        // {512, 3072, 3072},
-        // {256, 3072, 3072},
-        // {128, 3072, 3072},
+        {512, 3072, 3072},
+        {256, 3072, 3072},
+        {128, 3072, 3072},
         // {64, 3072, 3072},
         // {32, 3072, 3072},
         // {16, 3072, 3072},
