@@ -366,8 +366,8 @@ __device__ void matmul_tile(
     // local_a transpose tmp buffer
     constexpr uint32_t num_threads = (TH * TW) / (CH * CW);
     constexpr uint32_t transpose_size = ((AH * AW / num_threads) == 0 ? 1 : (AH * AW / num_threads)) * 4;
-    float tmp[transpose_size];
-    float4 *tmp4 = reinterpret_cast<float4*>(tmp);
+    float tmp_buffer[transpose_size];
+    float4 *tmp4 = reinterpret_cast<float4*>(tmp_buffer);
 
     // Iterate over local buffers
     for (uint32_t idx = 0; idx < size_k / AW - 1; ++idx) {
@@ -385,11 +385,11 @@ __device__ void matmul_tile(
         // Iterate over a_i, b_k
         #pragma unroll
         for (uint32_t k = 0; k < AW; ++k) {
+            const uint32_t a_i_offset = k * (AH + 1) + start_i;
             const uint32_t b_k_offset = k * BW + start_j;
             #pragma unroll
             for (uint32_t j = 0; j < CW; ++j) {
                 const float tmp = local_b[b_k_offset + j];
-                const uint32_t a_i_offset = k * (AH + 1) + start_i;
                 #pragma unroll
                 for (uint32_t i = 0; i < CH; ++i) {
                     local_c_ij[i * CW + j] += local_a[a_i_offset + i] * tmp;
@@ -407,11 +407,11 @@ __device__ void matmul_tile(
     transpose_buffer(local_a, AW, AH * AW, tmp4);
     #pragma unroll
     for (uint32_t k = 0; k < AW; ++k) {
+        const uint32_t a_i_offset = k * (AH + 1) + start_i;
         const uint32_t b_k_offset = k * BW + start_j;
         #pragma unroll
         for (uint32_t j = 0; j < CW; ++j) {
             const float tmp = local_b[b_k_offset + j];
-            const uint32_t a_i_offset = k * (AH + 1) + start_i;
             #pragma unroll
             for (uint32_t i = 0; i < CH; ++i) {
                 local_c_ij[i * CW + j] += local_a[a_i_offset + i] * tmp;
@@ -604,8 +604,8 @@ __device__ void matmul_tile(
     // local_a transpose tmp buffer
     constexpr uint32_t num_threads = (TH * TW) / (CH * CW);
     constexpr uint32_t transpose_size = ((AH * AW / num_threads) == 0 ? 1 : (AH * AW / num_threads)) * 4;
-    float tmp[transpose_size];
-    float4 *tmp4 = reinterpret_cast<float4*>(tmp);
+    float tmp_buffer[transpose_size];
+    float4 *tmp4 = reinterpret_cast<float4*>(tmp_buffer);
 
     // Iterate over local buffers
     for (uint32_t idx = 0; idx < TD / AW - 1; ++idx) {
@@ -623,11 +623,11 @@ __device__ void matmul_tile(
         // Iterate over a_i, b_k
         #pragma unroll
         for (uint32_t k = 0; k < AW; ++k) {
+            const uint32_t a_i_offset = k * (AH + 1) + start_i;
             const uint32_t b_k_offset = k * BW + start_j;
             #pragma unroll
             for (uint32_t j = 0; j < CW; ++j) {
                 const float tmp = local_b[b_k_offset + j];
-                const uint32_t a_i_offset = k * (AH + 1) + start_i;
                 #pragma unroll
                 for (uint32_t i = 0; i < CH; ++i) {
                     local_c_ij[i * CW + j] += local_a[a_i_offset + i] * tmp;
@@ -645,11 +645,11 @@ __device__ void matmul_tile(
     transpose_buffer(local_a, AW, AH * AW, tmp4);
     #pragma unroll
     for (uint32_t k = 0; k < AW; ++k) {
+        const uint32_t a_i_offset = k * (AH + 1) + start_i;
         const uint32_t b_k_offset = k * BW + start_j;
         #pragma unroll
         for (uint32_t j = 0; j < CW; ++j) {
             const float tmp = local_b[b_k_offset + j];
-            const uint32_t a_i_offset = k * (AH + 1) + start_i;
             #pragma unroll
             for (uint32_t i = 0; i < CH; ++i) {
                 local_c_ij[i * CW + j] += local_a[a_i_offset + i] * tmp;
@@ -817,7 +817,7 @@ void launch_matmul_improved_reduce(
            matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
         } else if (size_k == 1024) {
             launch_specialized_kernel<
-                48, 8, 32,
+                32, 8, 32,
                 32, 128, 512, 32, 2 * 32, 2 * 32, 128, 4, 4,
                 2
             >(size_i, size_j, size_k, a, b, c, workspace);
