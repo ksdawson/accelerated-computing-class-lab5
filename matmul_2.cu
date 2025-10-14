@@ -603,7 +603,7 @@ __device__ void matmul_tile(
 
     // local_a transpose tmp buffer
     constexpr uint32_t num_threads = (TH * TW) / (CH * CW);
-    constexpr uint32_t transpose_size = (AH * AW / num_threads) * 4;
+    constexpr uint32_t transpose_size = ((AH * AW / num_threads) == 0 ? 1 : (AH * AW / num_threads)) * 4;
     float tmp[transpose_size];
     float4 *tmp4 = reinterpret_cast<float4*>(tmp);
 
@@ -767,7 +767,7 @@ __global__ void matmul_reduce(
 }
 
 size_t get_workspace_size(int32_t size_i, int32_t size_j, int32_t size_k) {
-    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 768) * sizeof(float);
+    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 384) * sizeof(float);
 }
 
 template <
@@ -826,11 +826,22 @@ void launch_matmul_improved_reduce(
             32, 256, 768, 32, 32, 32, 256, 4, 8,
             4
         >(size_i, size_j, size_k, a, b, c, workspace);
+        // launch_specialized_kernel<
+        //     48, 8, 32,
+        //     32, 512, 384, 32, 32, 32, 512, 8, 8,
+        //     4
+        // >(size_i, size_j, size_k, a, b, c, workspace);
     } else if (size_i == 16) {
         launch_specialized_kernel<
             48, 8, 32,
             16, 128, 1536, 16, 32, 32, 128, 2, 4,
             2
+        >(size_i, size_j, size_k, a, b, c, workspace);
+    } else if (size_i == 1) {
+        launch_specialized_kernel<
+            48, 8, 32,
+            1, 256, 768, 1, 32, 32, 256, 1, 1,
+            4
         >(size_i, size_j, size_k, a, b, c, workspace);
     } else {
         return;
@@ -1226,7 +1237,7 @@ int main(int argc, char **argv) {
         {64, 3072, 3072},
         {32, 3072, 3072},
         {16, 3072, 3072},
-        // {1, 3072, 3072},
+        {1, 3072, 3072},
         // {256, 256, 256},
         // {256, 256, 1024},
         // {256, 256, 8192},
