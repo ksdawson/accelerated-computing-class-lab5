@@ -526,12 +526,12 @@ void launch_matmul_improved(
     if (size_j == 128) {
         launch_specialized_kernel<
             B, W, T,
-            TH/8, TW/8, AH/8, 2 * AW, 2 * BH, BW/8, CH/8, CW/8 // 8, 32, 8, 32, 32, 32, 1, 1
+            TH/8, TW/4, AH/8, 2 * AW, 2 * BH, BW/4, CH/8, CW/4 // 8, 64, 8, 32, 32, 64, 1, 2
         >(size_i, size_j, size_k, a, b, c);
     } else if (size_j == 256) {
         launch_specialized_kernel<
             B, W, T,
-            TH/8, TW/2, AH/8, AW, BH, BW/2, CH/8, CW/2 // 8, 128, 8, 32, 32, 128, 1, 4
+            TH/4, TW/2, AH/4, AW, BH, BW/2, CH/4, CW/2 // 16, 128, 16, 32, 32, 128, 2, 4
         >(size_i, size_j, size_k, a, b, c);
     } else if (size_j == 3072) {
         if (size_i == 3072 || size_i == 512 || size_i == 256) {
