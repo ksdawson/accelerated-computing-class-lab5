@@ -75,8 +75,8 @@ template <int N> __device__ __forceinline__ void async_wait_pending() {
 #define HAS_LAB_4_BASELINE_IMPL // <~~ keep this line if you want to benchmark your Lab 4 kernel!
 
 __device__ void transpose_buffer(
-    float *dst, uint32_t dst_width,
-    uint32_t num_items, float4 *tmp4
+    float *dst, const uint32_t dst_width,
+    const uint32_t num_items, float4 *tmp4
 ) {
     // Vectorize dst
     float4 *dst4 = reinterpret_cast<float4*>(dst);
@@ -101,9 +101,9 @@ __device__ void transpose_buffer(
     __syncthreads();
 }
 __device__ void load_buffer(
-    const float *src, uint32_t src_width,
-    float *dst, uint32_t dst_width,
-    uint32_t num_items
+    const float *src, const uint32_t src_width,
+    float *dst, const uint32_t dst_width,
+    const uint32_t num_items
 ) {
     const float4 *src4 = reinterpret_cast<const float4*>(src);
     float4 *dst4 = reinterpret_cast<float4*>(dst);
@@ -120,9 +120,9 @@ __device__ void load_buffer(
     __syncthreads();
 }
 __device__ void load_buffer_async(
-    float const *src, uint32_t src_width, 
-    float *dst, const uint32_t dst_width,
-    uint32_t num_items
+    float const *src, const uint32_t src_width, 
+    float *dst, const const uint32_t dst_width,
+    const uint32_t num_items
 ) {
     for (uint32_t idx = threadIdx.x; idx < num_items / 4; idx += blockDim.x) {
         // Get index to copy
@@ -221,7 +221,7 @@ template <
     uint32_t BH, uint32_t BW, // B in SMEM tile size
     uint32_t CH, uint32_t CW  // C in registers tile size
 >
-__launch_bounds__(1024)
+__launch_bounds__((TH*TW)/(CH*CW))
 __global__ void matmul_l1_reg(
     const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a,  float const *b, float *c
@@ -243,10 +243,10 @@ __global__ void matmul_l1_reg(
     // Iterate over tiles
     for (uint32_t idx = blockIdx.x; idx < tiles_per_col * tiles_per_row; idx += gridDim.x) {
         // Tile indices
-        // uint32_t tile_i = idx / tiles_per_row; // Row major
-        // uint32_t tile_j = idx % tiles_per_row;
-        uint32_t tile_j = idx / tiles_per_col; // Col major
-        uint32_t tile_i = idx % tiles_per_col;
+        // const uint32_t tile_i = idx / tiles_per_row; // Row major
+        // const uint32_t tile_j = idx % tiles_per_row;
+        const uint32_t tile_j = idx / tiles_per_col; // Col major
+        const uint32_t tile_i = idx % tiles_per_col;
 
         // Move buffers
         float const *tile_a = a + tile_i * TH * size_k;
@@ -267,7 +267,7 @@ template <
     uint32_t TH, uint32_t TW, uint32_t AH, uint32_t AW, uint32_t BH, uint32_t BW, uint32_t CH, uint32_t CW  // Problem dimensions
 >
 void launch_specialized_kernel(
-    int32_t size_i, int32_t size_j, int32_t size_k,
+    const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a, float const *b, float *c) {
     // Set dynamic shared memory size
     constexpr int shmem_size_bytes = (AH * AW + BH * BW) * 2 * sizeof(float); // Double buffer of floats
@@ -437,7 +437,7 @@ template <
     uint32_t BH, uint32_t BW, // B in SMEM tile size
     uint32_t CH, uint32_t CW  // C in registers tile size
 >
-__launch_bounds__(256)
+__launch_bounds__((TH*TW)/(CH*CW))
 __global__ void matmul_improved(
     const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a,  float const *b, float *c
@@ -459,10 +459,10 @@ __global__ void matmul_improved(
     // Iterate over tiles
     for (uint32_t idx = blockIdx.x; idx < tiles_per_col * tiles_per_row; idx += gridDim.x) {
         // Tile indices
-        uint32_t tile_i = idx / tiles_per_row; // Row major
-        uint32_t tile_j = idx % tiles_per_row;
-        // uint32_t tile_j = idx / tiles_per_col; // Col major
-        // uint32_t tile_i = idx % tiles_per_col;
+        const uint32_t tile_i = idx / tiles_per_row; // Row major
+        const uint32_t tile_j = idx % tiles_per_row;
+        // const uint32_t tile_j = idx / tiles_per_col; // Col major
+        // const uint32_t tile_i = idx % tiles_per_col;
 
         // Move buffers
         float const *tile_a = a + tile_i * TH * size_k;
@@ -483,7 +483,7 @@ template <
     uint32_t TH, uint32_t TW, uint32_t AH, uint32_t AW, uint32_t BH, uint32_t BW, uint32_t CH, uint32_t CW  // Problem dimensions
 >
 void launch_specialized_kernel(
-    int32_t size_i, int32_t size_j, int32_t size_k,
+    const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a, float const *b, float *c) {
     // Set dynamic shared memory size
     constexpr int shmem_size_bytes = ((AH + 1) * AW + BH * BW) * 2 * sizeof(float); // Double buffer of floats
@@ -677,7 +677,7 @@ template <
     uint32_t BH, uint32_t BW, // B in SMEM tile size
     uint32_t CH, uint32_t CW  // C in registers tile size
 >
-__launch_bounds__(256)
+__launch_bounds__((TH*TW)/(CH*CW))
 __global__ void matmul_improved(
     const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a,  float const *b, float *reduce_c
@@ -704,9 +704,9 @@ __global__ void matmul_improved(
     // Iterate over tiles
     for (uint32_t idx = blockIdx.x; idx < tiles_per_i * tiles_per_j * tiles_per_k; idx += gridDim.x) {
         // Tile indices
-        uint32_t tile_i = idx / (tiles_per_j * tiles_per_k);
-        uint32_t tile_j = (idx % (tiles_per_j * tiles_per_k)) / tiles_per_k;
-        uint32_t tile_k = (idx % (tiles_per_j * tiles_per_k)) % tiles_per_k;
+        const uint32_t tile_i = idx / (tiles_per_j * tiles_per_k);
+        const uint32_t tile_j = (idx % (tiles_per_j * tiles_per_k)) / tiles_per_k;
+        const uint32_t tile_k = (idx % (tiles_per_j * tiles_per_k)) % tiles_per_k;
 
         // Move buffers
         float const *tile_a = a + tile_i * TH * size_k + tile_k * TD;
@@ -776,7 +776,7 @@ template <
     uint32_t V_SIZE // Reduce dimensions
 >
 void launch_specialized_kernel(
-    int32_t size_i, int32_t size_j, int32_t size_k,
+    const int32_t size_i, const int32_t size_j, const int32_t size_k,
     float const *a, float const *b, float *c, void *workspace) {
     // Set dynamic shared memory size
     constexpr int shmem_size_bytes = ((AH + 1) * AW + BH * BW) * 2 * sizeof(float);
