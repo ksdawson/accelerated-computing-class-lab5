@@ -364,7 +364,8 @@ __device__ void matmul_tile(
     load_buffer(b, size_j, local_b, BW, BH * BW);
 
     // local_a transpose tmp buffer
-    constexpr uint32_t transpose_size = AH * AW / 256; // TODO: Don't hardcode # threads
+    constexpr uint32_t num_threads = (TH * TW) / (CH * CW);
+    constexpr uint32_t transpose_size = (AH * AW / num_threads) * 4; // TODO: Don't hardcode # threads
     float tmp[transpose_size];
     float4 *tmp4 = reinterpret_cast<float4*>(tmp);
 
@@ -477,6 +478,26 @@ __global__ void matmul_improved(
     }
 }
 
+template <
+    uint32_t B, uint32_t W, uint32_t T, // Kernel dimensions
+    uint32_t TH, uint32_t TW, uint32_t AH, uint32_t AW, uint32_t BH, uint32_t BW, uint32_t CH, uint32_t CW  // Problem dimensions
+>
+void launch_specialized_kernel(
+    int32_t size_i, int32_t size_j, int32_t size_k,
+    float const *a, float const *b, float *c) {
+    // Set dynamic shared memory size
+    constexpr int shmem_size_bytes = ((AH + 1) * AW + BH * BW) * 2 * sizeof(float); // Double buffer of floats
+    cudaFuncSetAttribute(
+        matmul_improved<TH, TW, AH, AW, BH, BW, CH, CW>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        shmem_size_bytes
+    );
+    // Launch the kernel
+    matmul_improved<TH, TW, AH, AW, BH, BW, CH, CW><<<B, W*T, shmem_size_bytes>>>(
+        size_i, size_j, size_k, a, b, c
+    );
+}
+
 void launch_matmul_improved(
     int32_t size_i,
     int32_t size_j,
@@ -485,24 +506,58 @@ void launch_matmul_improved(
     float const *b,
     float *c) {
     // Thread block dimensions
-    constexpr uint32_t num_blocks = 48;
-    constexpr uint32_t num_warps = 8; // Tuning parameter
-    constexpr uint32_t num_threads = 32;
+    constexpr uint32_t B = 48;
+    constexpr uint32_t W = 8; // Tuning parameter
+    constexpr uint32_t T = 32;
 
     // Tile dimensions
-    constexpr uint32_t subtile_size = 8; // Tuning parameter
-    constexpr uint32_t tile_height = num_warps * subtile_size;
-    constexpr uint32_t tile_width = num_threads * subtile_size;
+    constexpr uint32_t CH = 8; // Tuning parameter
+    constexpr uint32_t CW = CH;
+    constexpr uint32_t TH = W * CH;
+    constexpr uint32_t TW = T * CW;
 
     // SMEM dimensions
-    constexpr uint32_t smem_subtile_size = 1 * 32; // Tuning parameter
-    // local_a: tile_height x smem_subtile_size
-    // local_b: tile_width x smem_subtile_size
-    constexpr int smem_size_bytes = ((tile_height + 1) + tile_width) * smem_subtile_size * 2 * sizeof(float); // 2 float buffers each
+    constexpr uint32_t AH = TH;
+    constexpr uint32_t AW = 1 * 32; // Tuning parameter
+    constexpr uint32_t BH = AW;
+    constexpr uint32_t BW = TW;
 
-    // Should we have separate kernels for diff matrix sizes? The tile size above won't utilize all SMs for small matrices
-    CUDA_CHECK(cudaFuncSetAttribute(matmul_improved<tile_height, tile_width, tile_height, smem_subtile_size, smem_subtile_size, tile_width, subtile_size, subtile_size>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_bytes));
-    matmul_improved<tile_height, tile_width, tile_height, smem_subtile_size, smem_subtile_size, tile_width, subtile_size, subtile_size><<<num_blocks, num_warps * num_threads, smem_size_bytes>>>(size_i, size_j, size_k, a, b, c);
+    // Launch specialized kernel based on matrix dimensions
+    if (size_j == 128 || size_j == 256) {
+        launch_specialized_kernel<
+            B, W, T,
+            // TODO: Increase AW, BH?
+            TH/8, TW/8, AH/8, AW, BH, BW/8, CH/8, CW/8 // 8, 32, 8, 32, 32, 32, 1, 1
+        >(size_i, size_j, size_k, a, b, c);
+    } else if (size_j == 3072) {
+        if (size_i == 3072 || size_i == 512 || size_i == 256) {
+            launch_specialized_kernel<
+                B, W, T,
+                TH, TW, AH, AW, BH, BW, CH, CW // 64, 256, 64, 32, 32, 256, 8, 8
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 128 || size_i == 64) {
+            launch_specialized_kernel<
+                B, W, T,
+                TH/2, TW/2, AH/2, 2 * AW, 2 * BH, BW/2, CH/2, CW/2 // 32, 128, 32, 64, 64, 128, 4, 4
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 32 || size_i == 16) { 
+            launch_specialized_kernel<
+                B, W, T,
+                // TOOD: Should increase AW, BH 4x?
+                TH/8, TW/2, AH/8, AW, BH, BW/2, CH/8, CW/2 // 8, 128, 8, 32, 32, 128, 1, 4
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 1) { 
+            launch_specialized_kernel<
+                B, W/4, T,
+                // TODO: Increase AW, BH?
+                TH/64, TW/4, AH/64, 2 * AW, 2 * BH, BW/4, CH/8, CW/8 // 1, 64, 1, 64, 64, 64, 1, 1
+            >(size_i, size_j, size_k, a, b, c);
+        } else {
+            return;
+        }
+    } else {
+        return;
+    }
 }
 
 }; // namespace matmul_improved
@@ -914,17 +969,17 @@ int main(int argc, char **argv) {
 
     auto configs = std::vector<BenchmarkConfig>{
         {3072, 3072, 3072},
-        // {512, 3072, 3072},
-        // {256, 3072, 3072},
-        // {128, 3072, 3072},
-        // {64, 3072, 3072},
-        // {32, 3072, 3072},
-        // {16, 3072, 3072},
-        // {1, 3072, 3072},
-        // {256, 256, 256},
-        // {256, 256, 1024},
-        // {256, 256, 8192},
-        // {128, 128, 32768},
+        {512, 3072, 3072},
+        {256, 3072, 3072},
+        {128, 3072, 3072},
+        {64, 3072, 3072},
+        {32, 3072, 3072},
+        {16, 3072, 3072},
+        {1, 3072, 3072},
+        {256, 256, 256},
+        {256, 256, 1024},
+        {256, 256, 8192},
+        {128, 128, 32768},
     };
     auto data = read_test_data(test_data_dir, configs);
     run_all_impls(Phase::WARMUP, data, configs);
