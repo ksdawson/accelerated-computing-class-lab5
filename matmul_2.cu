@@ -858,6 +858,11 @@ void launch_matmul_improved_reduce(
                 16, 128, 1536, 16, 32, 32, 128, 2, 4,
                 2
             >(size_i, size_j, size_k, a, b, c, workspace);
+            // launch_specialized_kernel<
+            //     48, 8, 32,
+            //     16, 256, 768, 16, 32, 32, 256, 4, 4,
+            //     4
+            // >(size_i, size_j, size_k, a, b, c, workspace);
         } else if (size_i == 1) {
             launch_specialized_kernel<
                 48, 8, 32,
