@@ -588,8 +588,7 @@ template <
 __device__ void matmul_tile(
     const uint32_t size_i, const uint32_t size_j, const uint32_t size_k, // Matrix dimensions
     float const *a, float const *b, float *reduce_c, // Matrices in GMEM
-    float *local_a, float *local_b, float *local_a_stage, float *local_b_stage, // Matrices in SMEM
-    const uint32_t k_offset
+    float *local_a, float *local_b, float *local_a_stage, float *local_b_stage // Matrices in SMEM
 ) {
     // Each thread gets a c_ij block in the tile
     const uint32_t start_i = (threadIdx.x / (TW / CW)) * CH;
@@ -718,29 +717,49 @@ __global__ void matmul_improved(
             size_i, size_j, size_k,
             tile_a, tile_b, tile_reduce_c,
             local_a, local_b,
-            local_a_stage, local_b_stage,
-            tile_k
+            local_a_stage, local_b_stage
         );
     }
 }
 
-template <uint32_t TD>
+template <uint32_t TD, uint32_t V_SIZE>
 __launch_bounds__(1024)
 __global__ void matmul_reduce(
     const uint32_t size_i, const uint32_t size_j, const uint32_t size_k,
-    float *c, float *reduce_c
+    float *c, const float *reduce_c
 ) {
     const uint32_t reduce_j_offset = size_k / TD;
-    const uint32_t reduce_size_j = size_j * reduce_j_offset;
+    const uint32_t reduce_size_j   = size_j * reduce_j_offset;
     for (uint32_t idx = threadIdx.x; idx < size_i * size_j; idx += blockDim.x) {
         // Load a c_ij array from GMEM
         const uint32_t i = idx / size_j;
         const uint32_t c_j = idx % size_j;
         const uint32_t reduce_c_j = c_j * reduce_j_offset;
-        // TODO: Vectorize
+        const float *base = &reduce_c[i * reduce_size_j + reduce_c_j];
         float c_ij = 0.0f;
-        for (uint32_t k = 0; k < reduce_j_offset; ++k) {
-            c_ij += reduce_c[i * reduce_size_j + reduce_c_j + k];
+        // Select the vector size
+        if constexpr (V_SIZE == 1) {
+            #pragma unroll
+            for (uint32_t k = 0; k < reduce_j_offset; ++k)
+                c_ij += base[k];
+        }
+        else if constexpr (V_SIZE == 2) {
+            const float2 *vptr = reinterpret_cast<const float2*>(base);
+            const uint32_t vecCount = reduce_j_offset / 2;
+            #pragma unroll
+            for (uint32_t vk = 0; vk < vecCount; ++vk) {
+                float2 v = vptr[vk];
+                c_ij += v.x + v.y;
+            }
+        }
+        else if constexpr (V_SIZE == 4) {
+            const float4 *vptr = reinterpret_cast<const float4*>(base);
+            const uint32_t vecCount = reduce_j_offset / 4;
+            #pragma unroll
+            for (uint32_t vk = 0; vk < vecCount; ++vk) {
+                float4 v = vptr[vk];
+                c_ij += v.x + v.y + v.z + v.w;
+            }
         }
         // Write back at the end
         c[i * size_j + c_j] = c_ij;
@@ -748,7 +767,33 @@ __global__ void matmul_reduce(
 }
 
 size_t get_workspace_size(int32_t size_i, int32_t size_j, int32_t size_k) {
-    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 1536) * sizeof(float);
+    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 768) * sizeof(float);
+}
+
+template <
+    uint32_t B, uint32_t W, uint32_t T, // Kernel dimensions
+    uint32_t TH, uint32_t TW, uint32_t TD, uint32_t AH, uint32_t AW, uint32_t BH, uint32_t BW, uint32_t CH, uint32_t CW,  // Work dimensions
+    uint32_t V_SIZE // Reduce dimensions
+>
+void launch_specialized_kernel(
+    int32_t size_i, int32_t size_j, int32_t size_k,
+    float const *a, float const *b, float *c, void *workspace) {
+    // Set dynamic shared memory size
+    constexpr int shmem_size_bytes = ((AH + 1) * AW + BH * BW) * 2 * sizeof(float);
+    cudaFuncSetAttribute(
+        matmul_improved<TH, TW, TD, AH, AW, BH, BW, CH, CW>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize,
+        shmem_size_bytes
+    );
+    // Launch the work kernel
+    matmul_improved<TH, TW, TD, AH, AW, BH, BW, CH, CW><<<B, W*T, shmem_size_bytes>>>(
+        size_i, size_j, size_k, a, b, (float*)workspace
+    );
+    // Launch the reduce kernel
+    matmul_reduce<TD, V_SIZE><<<B, 32*T>>>(
+        size_i, size_j, size_k,
+        c, (float*)workspace
+    );
 }
 
 void launch_matmul_improved_reduce(
@@ -764,20 +809,29 @@ void launch_matmul_improved_reduce(
         // Don't use the reduce method if ixj is large enough
         matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
     } else if (size_i == 128) {
-        constexpr int shmem_size_bytes = ((64 + 1) * 32 + 32 * 256) * 2 * sizeof(float);
-        cudaFuncSetAttribute(
-            matmul_improved<64, 256, 1536, 64, 32, 32, 256, 8, 8>,
-            cudaFuncAttributeMaxDynamicSharedMemorySize,
-            shmem_size_bytes
-        );
-        matmul_improved<64, 256, 1536, 64, 32, 32, 256, 8, 8><<<48, 8*32, shmem_size_bytes>>>(
-            size_i, size_j, size_k,
-            a, b, (float*)workspace
-        );
-        matmul_reduce<1536><<<48, 32*32>>>(
-            size_i, size_j, size_k,
-            c, (float*)workspace
-        );
+        launch_specialized_kernel<
+            48, 8, 32,
+            64, 256, 1536, 64, 32, 32, 256, 8, 8,
+            2
+        >(size_i, size_j, size_k, a, b, c, workspace);
+    } else if (size_i == 64) {
+        launch_specialized_kernel<
+            48, 8, 32,
+            64, 256, 768, 64, 32, 32, 256, 8, 8,
+            4
+        >(size_i, size_j, size_k, a, b, c, workspace);
+    } else if (size_i == 32) {
+        launch_specialized_kernel<
+            48, 8, 32,
+            32, 256, 768, 32, 32, 32, 256, 4, 8,
+            4
+        >(size_i, size_j, size_k, a, b, c, workspace);
+    } else if (size_i == 16) {
+        launch_specialized_kernel<
+            48, 8, 32,
+            16, 128, 1536, 16, 32, 32, 128, 2, 4,
+            2
+        >(size_i, size_j, size_k, a, b, c, workspace);
     } else {
         return;
     }
@@ -1169,9 +1223,9 @@ int main(int argc, char **argv) {
         {512, 3072, 3072},
         {256, 3072, 3072},
         {128, 3072, 3072},
-        // {64, 3072, 3072},
-        // {32, 3072, 3072},
-        // {16, 3072, 3072},
+        {64, 3072, 3072},
+        {32, 3072, 3072},
+        {16, 3072, 3072},
         // {1, 3072, 3072},
         // {256, 256, 256},
         // {256, 256, 1024},
