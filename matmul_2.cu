@@ -365,7 +365,7 @@ __device__ void matmul_tile(
 
     // local_a transpose tmp buffer
     constexpr uint32_t num_threads = (TH * TW) / (CH * CW);
-    constexpr uint32_t transpose_size = (AH * AW / num_threads) * 4;
+    constexpr uint32_t transpose_size = ((AH * AW / num_threads) == 0 ? 1 : (AH * AW / num_threads)) * 4;
     float tmp[transpose_size];
     float4 *tmp4 = reinterpret_cast<float4*>(tmp);
 
