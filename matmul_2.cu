@@ -767,7 +767,7 @@ __global__ void matmul_reduce(
 }
 
 size_t get_workspace_size(int32_t size_i, int32_t size_j, int32_t size_k) {
-    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 384) * sizeof(float);
+    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 512) * sizeof(float);
 }
 
 template <
@@ -805,44 +805,68 @@ void launch_matmul_improved_reduce(
     float *c,       /* pointer to GPU memory */
     void *workspace /* pointer to GPU memory */
 ) {
-    if (size_i == 3072 || size_i == 512 || size_i == 256) {
-        // Don't use the reduce method if ixj is large enough
-        matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
-    } else if (size_i == 128) {
+    if (size_j == 128) {
         launch_specialized_kernel<
             48, 8, 32,
-            64, 256, 1536, 64, 32, 32, 256, 8, 8,
-            2
-        >(size_i, size_j, size_k, a, b, c, workspace);
-    } else if (size_i == 64) {
-        launch_specialized_kernel<
-            48, 8, 32,
-            64, 256, 768, 64, 32, 32, 256, 8, 8,
+            128, 128, 512, 128, 32, 32, 128, 8, 8,
             4
         >(size_i, size_j, size_k, a, b, c, workspace);
-    } else if (size_i == 32) {
-        launch_specialized_kernel<
-            48, 8, 32,
-            32, 256, 768, 32, 32, 32, 256, 4, 8,
-            4
-        >(size_i, size_j, size_k, a, b, c, workspace);
-        // launch_specialized_kernel<
-        //     48, 8, 32,
-        //     32, 512, 384, 32, 32, 32, 512, 8, 8,
-        //     4
-        // >(size_i, size_j, size_k, a, b, c, workspace);
-    } else if (size_i == 16) {
-        launch_specialized_kernel<
-            48, 8, 32,
-            16, 128, 1536, 16, 32, 32, 128, 2, 4,
-            2
-        >(size_i, size_j, size_k, a, b, c, workspace);
-    } else if (size_i == 1) {
-        launch_specialized_kernel<
-            48, 8, 32,
-            1, 256, 768, 1, 32, 32, 256, 1, 1,
-            4
-        >(size_i, size_j, size_k, a, b, c, workspace);
+    } else if (size_j == 256) {
+        if (size_k == 256) {
+           // k is too small
+           matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
+        } else if (size_k == 1024) {
+            launch_specialized_kernel<
+                48, 8, 32,
+                16, 128, 512, 16, 32, 32, 128, 2, 4,
+                2
+            >(size_i, size_j, size_k, a, b, c, workspace);
+        } else if (size_k == 8192) {
+            launch_specialized_kernel<
+                48, 8, 32,
+                64, 256, 512, 64, 32, 32, 256, 8, 8,
+                4
+            >(size_i, size_j, size_k, a, b, c, workspace);
+        } else {
+            return;
+        }
+    } else if (size_j == 3072) {
+        if (size_i == 3072 || size_i == 512 || size_i == 256) {
+            // Don't use the reduce method if ixj is large enough
+            matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 128) {
+            launch_specialized_kernel<
+                48, 8, 32,
+                64, 256, 1536, 64, 32, 32, 256, 8, 8,
+                2
+            >(size_i, size_j, size_k, a, b, c, workspace);
+        } else if (size_i == 64) {
+            launch_specialized_kernel<
+                48, 8, 32,
+                64, 256, 768, 64, 32, 32, 256, 8, 8,
+                4
+            >(size_i, size_j, size_k, a, b, c, workspace);
+        } else if (size_i == 32) {
+            launch_specialized_kernel<
+                48, 8, 32,
+                32, 256, 768, 32, 32, 32, 256, 4, 8,
+                4
+            >(size_i, size_j, size_k, a, b, c, workspace);
+        } else if (size_i == 16) {
+            launch_specialized_kernel<
+                48, 8, 32,
+                16, 128, 1536, 16, 32, 32, 128, 2, 4,
+                2
+            >(size_i, size_j, size_k, a, b, c, workspace);
+        } else if (size_i == 1) {
+            launch_specialized_kernel<
+                48, 8, 32,
+                1, 256, 768, 1, 32, 32, 256, 1, 1,
+                4
+            >(size_i, size_j, size_k, a, b, c, workspace);
+        } else {
+            return;
+        }
     } else {
         return;
     }
@@ -1238,10 +1262,10 @@ int main(int argc, char **argv) {
         {32, 3072, 3072},
         {16, 3072, 3072},
         {1, 3072, 3072},
-        // {256, 256, 256},
-        // {256, 256, 1024},
-        // {256, 256, 8192},
-        // {128, 128, 32768},
+        {256, 256, 256},
+        {256, 256, 1024},
+        {256, 256, 8192},
+        {128, 128, 32768},
     };
     auto data = read_test_data(test_data_dir, configs);
     run_all_impls(Phase::WARMUP, data, configs);
