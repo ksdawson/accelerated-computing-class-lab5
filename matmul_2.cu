@@ -365,7 +365,7 @@ __device__ void matmul_tile(
 
     // local_a transpose tmp buffer
     constexpr uint32_t num_threads = (TH * TW) / (CH * CW);
-    constexpr uint32_t transpose_size = (AH * AW / num_threads) * 4; // TODO: Don't hardcode # threads
+    constexpr uint32_t transpose_size = (AH * AW / num_threads) * 4;
     float tmp[transpose_size];
     float4 *tmp4 = reinterpret_cast<float4*>(tmp);
 
@@ -523,11 +523,15 @@ void launch_matmul_improved(
     constexpr uint32_t BW = TW;
 
     // Launch specialized kernel based on matrix dimensions
-    if (size_j == 128 || size_j == 256) {
+    if (size_j == 128) {
         launch_specialized_kernel<
             B, W, T,
-            // TODO: Increase AW, BH?
-            TH/8, TW/8, AH/8, AW, BH, BW/8, CH/8, CW/8 // 8, 32, 8, 32, 32, 32, 1, 1
+            TH/8, TW/8, AH/8, 2 * AW, 2 * BH, BW/8, CH/8, CW/8 // 8, 32, 8, 32, 32, 32, 1, 1
+        >(size_i, size_j, size_k, a, b, c);
+    } else if (size_j == 256) {
+        launch_specialized_kernel<
+            B, W, T,
+            TH/8, TW/2, AH/8, AW, BH, BW/2, CH/8, CW/2 // 8, 128, 8, 32, 32, 128, 1, 4
         >(size_i, size_j, size_k, a, b, c);
     } else if (size_j == 3072) {
         if (size_i == 3072 || size_i == 512 || size_i == 256) {
@@ -535,21 +539,29 @@ void launch_matmul_improved(
                 B, W, T,
                 TH, TW, AH, AW, BH, BW, CH, CW // 64, 256, 64, 32, 32, 256, 8, 8
             >(size_i, size_j, size_k, a, b, c);
-        } else if (size_i == 128 || size_i == 64) {
+        } else if (size_i == 128) {
+            launch_specialized_kernel<
+                B, W, T,
+                TH/2, TW, AH/2, AW, BH, BW, CH/2, CW // 32, 256, 32, 32, 32, 256, 4, 8
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 64) {
             launch_specialized_kernel<
                 B, W, T,
                 TH/2, TW/2, AH/2, 2 * AW, 2 * BH, BW/2, CH/2, CW/2 // 32, 128, 32, 64, 64, 128, 4, 4
             >(size_i, size_j, size_k, a, b, c);
-        } else if (size_i == 32 || size_i == 16) { 
+        } else if (size_i == 32) { 
             launch_specialized_kernel<
                 B, W, T,
-                // TOOD: Should increase AW, BH 4x?
+                TH/4, TW/2, AH/4, 2 * AW, 2 * BH, BW/2, CH/4, CW/2 // 16, 128, 16, 64, 64, 128, 2, 4
+            >(size_i, size_j, size_k, a, b, c);
+        } else if (size_i == 16) {
+            launch_specialized_kernel<
+                B, W, T,
                 TH/8, TW/2, AH/8, AW, BH, BW/2, CH/8, CW/2 // 8, 128, 8, 32, 32, 128, 1, 4
             >(size_i, size_j, size_k, a, b, c);
         } else if (size_i == 1) { 
             launch_specialized_kernel<
-                B, W/4, T,
-                // TODO: Increase AW, BH?
+                B, W/4, T, // 48, 2, 32
                 TH/64, TW/4, AH/64, 2 * AW, 2 * BH, BW/4, CH/8, CW/8 // 1, 64, 1, 64, 64, 64, 1, 1
             >(size_i, size_j, size_k, a, b, c);
         } else {
