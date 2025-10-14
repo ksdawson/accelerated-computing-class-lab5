@@ -767,7 +767,7 @@ __global__ void matmul_reduce(
 }
 
 size_t get_workspace_size(int32_t size_i, int32_t size_j, int32_t size_k) {
-    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 64) * sizeof(float);
+    return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 512) * sizeof(float);
 }
 
 template <
@@ -808,7 +808,7 @@ void launch_matmul_improved_reduce(
     if (size_j == 128) {
         launch_specialized_kernel<
             48, 8, 32,
-            128, 128, 512, 128, 32, 32, 128, 8, 8,
+            32, 128, 2048, 32, 32, 32, 128, 4, 4,
             4
         >(size_i, size_j, size_k, a, b, c, workspace);
     } else if (size_j == 256) {
@@ -816,15 +816,10 @@ void launch_matmul_improved_reduce(
            // k is too small
            matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
         } else if (size_k == 1024) {
-            // launch_specialized_kernel<
-            //     48, 8, 32,
-            //     32, 128, 512, 32, 32, 32, 128, 4, 4,
-            //     2
-            // >(size_i, size_j, size_k, a, b, c, workspace);
             launch_specialized_kernel<
                 48, 8, 32,
-                64, 256, 64, 64, 32, 32, 256, 8, 8,
-                4
+                32, 128, 512, 32, 32, 32, 128, 4, 4,
+                2
             >(size_i, size_j, size_k, a, b, c, workspace);
         } else if (size_k == 8192) {
             launch_specialized_kernel<
