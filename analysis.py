@@ -2,7 +2,7 @@ def calc_flops(problem_sizes):
     print('GFlops')
     data = []
     for problem_size in problem_sizes:
-        M, K, N = problem_size[0], problem_size[1], problem_size[2]
+        M, N, K = problem_size[0], problem_size[1], problem_size[2]
         total_flops = 2*K*M*N
         print(problem_size, ':', total_flops * 10**-9) # Convert to GFlops
         data.append((problem_size, total_flops))
@@ -22,7 +22,7 @@ def calc_bytes(problem_sizes):
     print('MB')
     data = []
     for problem_size in problem_sizes:
-        M, K, N = problem_size[0], problem_size[1], problem_size[2]
+        M, N, K = problem_size[0], problem_size[1], problem_size[2]
         load_data = (M*K + K*N) * 4 # Floats are 4 bytes
         store_data = (M*N) * 4
         print(problem_size, ':', load_data * 10**-6, ", ", store_data * 10**-6) # Convert to MB

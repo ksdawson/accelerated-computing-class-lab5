@@ -824,7 +824,7 @@ void launch_matmul_improved_reduce(
         } else if (size_k == 8192) {
             launch_specialized_kernel<
                 48, 8, 32,
-                64, 256, 512, 64, 32, 32, 256, 8, 8,
+                32, 128, 2048, 32, 32, 32, 128, 4, 4,
                 4
             >(size_i, size_j, size_k, a, b, c, workspace);
         } else {
