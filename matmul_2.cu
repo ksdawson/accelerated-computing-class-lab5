@@ -665,7 +665,7 @@ __device__ void matmul_tile(
     for (uint32_t c_ij_idx = 0; c_ij_idx < CH * CW; ++c_ij_idx) {
         const uint32_t i = start_i + c_ij_idx / CW;
         const uint32_t j = start_j + c_ij_idx % CW;
-        reduce_c[i * reduce_size_j + j * reduce_j_offset + k_offset] = local_c_ij[c_ij_idx];
+        reduce_c[i * reduce_size_j + j * reduce_j_offset] = local_c_ij[c_ij_idx];
     }
 
     // Make sure the whole tile is done before moving on
