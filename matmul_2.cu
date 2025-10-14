@@ -730,7 +730,7 @@ __global__ void matmul_reduce(
 ) {
     const uint32_t reduce_j_offset = size_k / TD;
     const uint32_t reduce_size_j   = size_j * reduce_j_offset;
-    for (uint32_t idx = threadIdx.x; idx < size_i * size_j; idx += blockDim.x) {
+    for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size_i * size_j; idx += gridDim.x * blockDim.x) {
         // Load a c_ij array from GMEM
         const uint32_t i = idx / size_j;
         const uint32_t c_j = idx % size_j;
@@ -766,6 +766,31 @@ __global__ void matmul_reduce(
     }
 }
 
+// template <uint32_t TD>
+// __launch_bounds__(1024)
+// __global__ void matmul_reduce(
+//     const uint32_t size_i, const uint32_t size_j, const uint32_t size_k,
+//     float *c, const float *reduce_c
+// ) {
+//     const uint32_t c_ij_width = size_k / TD;
+//     // Vectorize
+//     const uint32_t size_vj = size_j / 4;
+//     float4 *c4 = reinterpret_cast<float4*>(c);
+//     float4 *reduce_c4 = reinterpret_cast<float4*>(reduce_c);
+//     // Loop over vectors of c_ij's
+//     for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < size_i * size_vj; idx += gridDim.x * blockDim.x) {
+//         const uint32_t vi = idx / size_vj;
+//         const uint32_t vj = idx % size_vj;
+//         float4 c_ij = {0.0f, 0.0f, 0.0f, 0.0f};
+//         const uint32_t start_offset = idx * c_ij_width;
+//         for (uint32_t k_tile = 0; k_tile < c_ij_width; ++k_tile) {
+//             c_ij += reduce_c4[start_offset + k_tile];
+//         }
+//         // Write back at the end
+//         c4[vi * size_vj + vj] = c_ij;
+//     }
+// }
+
 size_t get_workspace_size(int32_t size_i, int32_t size_j, int32_t size_k) {
     return (size_t)size_i * (size_t)size_j * (size_t)(size_k / 512) * sizeof(float);
 }
@@ -794,6 +819,10 @@ void launch_specialized_kernel(
         size_i, size_j, size_k,
         c, (float*)workspace
     );
+    // matmul_reduce<TD><<<B, 32*T>>>(
+    //     size_i, size_j, size_k,
+    //     c, (float*)workspace
+    // );
 }
 
 void launch_matmul_improved_reduce(
