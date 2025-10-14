@@ -121,7 +121,7 @@ __device__ void load_buffer(
 }
 __device__ void load_buffer_async(
     float const *src, const uint32_t src_width, 
-    float *dst, const const uint32_t dst_width,
+    float *dst, const uint32_t dst_width,
     const uint32_t num_items
 ) {
     for (uint32_t idx = threadIdx.x; idx < num_items / 4; idx += blockDim.x) {
@@ -525,12 +525,12 @@ void launch_matmul_improved(
     // Launch specialized kernel based on matrix dimensions
     if (size_j == 128) {
         launch_specialized_kernel<
-            B, W, T,
+            32, W, T,
             TH/8, TW/4, AH/8, 2 * AW, 2 * BH, BW/4, CH/8, CW/4 // 8, 64, 8, 32, 32, 64, 1, 2
         >(size_i, size_j, size_k, a, b, c);
     } else if (size_j == 256) {
         launch_specialized_kernel<
-            B, W, T,
+            32, W, T,
             TH/4, TW/2, AH/4, AW, BH, BW/2, CH/4, CW/2 // 16, 128, 16, 32, 32, 128, 2, 4
         >(size_i, size_j, size_k, a, b, c);
     } else if (size_j == 3072) {
@@ -871,42 +871,43 @@ void launch_matmul_improved_reduce(
             return;
         }
     } else if (size_j == 3072) {
-        if (size_i == 3072 || size_i == 512 || size_i == 256) {
-            // Don't use the reduce method if ixj is large enough
-            matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
-        } else if (size_i == 128) {
-            launch_specialized_kernel<
-                48, 8, 32,
-                64, 256, 1536, 64, 32, 32, 256, 8, 8,
-                2
-            >(size_i, size_j, size_k, a, b, c, workspace);
-        } else if (size_i == 64) {
-            launch_specialized_kernel<
-                48, 8, 32,
-                64, 256, 768, 64, 32, 32, 256, 8, 8,
-                4
-            >(size_i, size_j, size_k, a, b, c, workspace);
-        } else if (size_i == 32) {
-            launch_specialized_kernel<
-                48, 8, 32,
-                32, 256, 768, 32, 32, 32, 256, 4, 8,
-                4
-            >(size_i, size_j, size_k, a, b, c, workspace);
-        } else if (size_i == 16) {
-            launch_specialized_kernel<
-                48, 8, 32,
-                16, 128, 1536, 16, 32, 32, 128, 2, 4,
-                2
-            >(size_i, size_j, size_k, a, b, c, workspace);
-        } else if (size_i == 1) {
-            launch_specialized_kernel<
-                48, 8, 32,
-                1, 256, 768, 1, 32, 32, 256, 1, 1,
-                4
-            >(size_i, size_j, size_k, a, b, c, workspace);
-        } else {
-            return;
-        }
+        matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
+        // if (size_i == 3072 || size_i == 512 || size_i == 256) {
+        //     // Don't use the reduce method if ixj is large enough
+        //     matmul_improved::launch_matmul_improved(size_i, size_j, size_k, a, b, c);
+        // } else if (size_i == 128) {
+        //     launch_specialized_kernel<
+        //         48, 8, 32,
+        //         64, 256, 1536, 64, 32, 32, 256, 8, 8,
+        //         2
+        //     >(size_i, size_j, size_k, a, b, c, workspace);
+        // } else if (size_i == 64) {
+        //     launch_specialized_kernel<
+        //         48, 8, 32,
+        //         64, 256, 768, 64, 32, 32, 256, 8, 8,
+        //         4
+        //     >(size_i, size_j, size_k, a, b, c, workspace);
+        // } else if (size_i == 32) {
+        //     launch_specialized_kernel<
+        //         48, 8, 32,
+        //         32, 256, 768, 32, 32, 32, 256, 4, 8,
+        //         4
+        //     >(size_i, size_j, size_k, a, b, c, workspace);
+        // } else if (size_i == 16) {
+        //     launch_specialized_kernel<
+        //         48, 8, 32,
+        //         16, 128, 1536, 16, 32, 32, 128, 2, 4,
+        //         2
+        //     >(size_i, size_j, size_k, a, b, c, workspace);
+        // } else if (size_i == 1) {
+        //     launch_specialized_kernel<
+        //         48, 8, 32,
+        //         1, 256, 768, 1, 32, 32, 256, 1, 1,
+        //         4
+        //     >(size_i, size_j, size_k, a, b, c, workspace);
+        // } else {
+        //     return;
+        // }
     } else {
         return;
     }
